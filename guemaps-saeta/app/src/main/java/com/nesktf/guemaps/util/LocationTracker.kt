@@ -81,6 +81,8 @@ class LocationTracker(private val context: Context) {
         }
     }
 
+    fun isTracking(): Boolean = locationListener != null
+
     fun stopLocationUpdates(onLocatingChanged: ((Boolean) -> Unit)? = null) {
         onLocatingChanged?.invoke(false)
         locationListener?.let {

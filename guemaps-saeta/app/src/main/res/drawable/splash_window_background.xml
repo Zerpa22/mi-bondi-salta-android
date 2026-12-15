@@ -5,5 +5,5 @@
         android:width="216dp"
         android:height="216dp"
         android:gravity="center"
-        android:drawable="@drawable/pic_guemaps" />
+        android:drawable="@drawable/logo_mi_bondi" />
 </layer-list>

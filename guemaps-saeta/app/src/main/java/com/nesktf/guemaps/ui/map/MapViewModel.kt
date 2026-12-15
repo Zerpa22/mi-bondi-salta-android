@@ -22,9 +22,13 @@ import com.nesktf.guemaps.data.model.BusStopRecord
 import com.nesktf.guemaps.data.model.FlatBusLine
 import com.nesktf.guemaps.data.model.MapBusStop
 import com.nesktf.guemaps.data.model.clusterBusStops
+import com.nesktf.guemaps.data.remote.PollingBackoffPolicy
 import com.nesktf.guemaps.data.remote.SaetaApiClient
+import com.nesktf.guemaps.data.remote.SaetaApiErrorParser
 import com.nesktf.guemaps.data.repository.BusRepository
 import com.nesktf.guemaps.util.LocationTracker
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -44,7 +48,7 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
 
     companion object {
         const val MAX_SELECTED_LINES = 5
-        const val POLLING_INTERVAL_MS = 10_000L // 10 seconds polling interval
+        const val POLLING_INTERVAL_MS = PollingBackoffPolicy.DEFAULT_POLLING_INTERVAL_MS
         const val SPEED_BUFFER_SIZE = 16
 
         /**
@@ -58,11 +62,22 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
     private val mapPreferences = MapPreferences(application)
     private val locationTracker = LocationTracker(application)
     private val repository: BusRepository
+    private val pollingBackoffPolicy = PollingBackoffPolicy()
     private var busPollingJob: Job? = null
     private val busSpeedTracker = com.nesktf.guemaps.data.model.BusSpeedTracker(bufferSize = SPEED_BUFFER_SIZE)
     private val connectivityManager = application.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var reconnectionJob: Job? = null
+    private var groupsLoadJob: Job? = null
+
+    @Volatile
+    private var isForegroundActive: Boolean = false
+
+    @Volatile
+    private var hasPendingConnectionRecovery: Boolean = false
+
+    @Volatile
+    private var lastKnownNetworkAvailable: Boolean = true
 
     private val _uiState = MutableStateFlow(MapUiState())
     val uiState: StateFlow<MapUiState> = _uiState.asStateFlow()
@@ -70,6 +85,10 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
     init {
         repository = (application as? GuemapsApplication)?.busRepository
             ?: BusRepository(SaetaApiClient(), GuemapsDatabase(application))
+
+        val initialNetworkAvailable = isNetworkAvailable()
+        lastKnownNetworkAvailable = initialNetworkAvailable
+        _uiState.update { it.copy(isNetworkAvailable = initialNetworkAvailable) }
 
         // Setup network connectivity callback for offline/online handling
         setupNetworkCallback()
@@ -112,7 +131,6 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
             enrichedSavedLines.forEach { line ->
                 loadRouteForLine(line.codLinea)
             }
-            restartActiveBusesPolling()
         }
 
         loadBusGroups()
@@ -120,6 +138,8 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearAllLines() {
         busPollingJob?.cancel()
+        busPollingJob = null
+        pollingBackoffPolicy.reset()
         saveSelectedLines(emptyList())
         _uiState.update {
             it.copy(
@@ -130,8 +150,11 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
                 activeBuses = emptyList(),
                 busLiveDetails = emptyMap(),
                 selectedBusInterno = null,
+                hasBusUpdateError = false,
+                busesErrorMessage = null,
                 errorMessage = null,
-                isLoadingRoute = false
+                isLoadingRoute = false,
+                isLoadingBuses = false
             )
         }
     }
@@ -152,7 +175,9 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun loadBusGroups(forceNetwork: Boolean = false) {
-        viewModelScope.launch {
+        if (groupsLoadJob?.isActive == true && !forceNetwork) return
+        groupsLoadJob?.cancel()
+        groupsLoadJob = viewModelScope.launch {
             _uiState.update { it.copy(isLoadingGroups = true, errorMessage = null) }
             val result = repository.getBusGroups(forceNetwork = forceNetwork)
             result.onSuccess { groupsResult ->
@@ -210,7 +235,7 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update {
                     it.copy(
                         isLoadingGroups = false,
-                        errorMessage = error.localizedMessage ?: "Error al cargar líneas de colectivos"
+                        errorMessage = SaetaApiErrorParser.formatUserMessage(error)
                     )
                 }
             }
@@ -253,6 +278,8 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
                     activeBuses = allBuses,
                     selectedBusInterno = updatedSelectedBus,
                     selectedReferenceStop = updatedRefStop,
+                    hasBusUpdateError = if (updatedLines.isEmpty()) false else it.hasBusUpdateError,
+                    busesErrorMessage = if (updatedLines.isEmpty()) null else it.busesErrorMessage,
                     errorMessage = null
                 )
             }
@@ -266,6 +293,8 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
                 restartActiveBusesPolling()
             } else {
                 busPollingJob?.cancel()
+                busPollingJob = null
+                pollingBackoffPolicy.reset()
             }
         } else {
             if (state.selectedLines.size >= MAX_SELECTED_LINES) {
@@ -294,6 +323,7 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             loadRouteForLine(line.codLinea)
+            pollingBackoffPolicy.reset()
             restartActiveBusesPolling()
         }
     }
@@ -347,9 +377,11 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
                     val updatedMap = if (updatedLineData != null) {
                         state.activeLines + (lineId to updatedLineData)
                     } else state.activeLines
+                    val anyLoading = updatedMap.values.any { it.isLoadingRoute }
                     state.copy(
                         activeLines = updatedMap,
-                        errorMessage = error.localizedMessage ?: "Error al cargar recorrido"
+                        isLoadingRoute = anyLoading,
+                        errorMessage = SaetaApiErrorParser.formatUserMessage(error)
                     )
                 }
             }
@@ -366,20 +398,132 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
         return _uiState.value.isGroupsOffline || _uiState.value.isRouteOffline || !isNetworkAvailable()
     }
 
+    fun onMapStart() {
+        val alreadyForeground = isForegroundActive
+        isForegroundActive = true
+
+        val netAvailable = isNetworkAvailable()
+        lastKnownNetworkAvailable = netAvailable
+
+        _uiState.update { state ->
+            state.copy(
+                isNetworkAvailable = netAvailable,
+                hasBusUpdateError = if (!netAvailable && state.selectedLines.isNotEmpty()) true else state.hasBusUpdateError,
+                busesErrorMessage = if (!netAvailable && state.selectedLines.isNotEmpty()) {
+                    getApplication<Application>().getString(R.string.map_no_internet_buses)
+                } else {
+                    state.busesErrorMessage
+                }
+            )
+        }
+
+        if (isLocationPermissionGranted() && isLocationProviderEnabled()) {
+            if (!locationTracker.isTracking()) {
+                requestUserLocation()
+            }
+        }
+
+        if (alreadyForeground) return
+
+        if (netAvailable) {
+            val state = _uiState.value
+            val groupsMissingAndIdle = state.busGroups == null && groupsLoadJob?.isActive != true
+            val needsRecovery = hasPendingConnectionRecovery ||
+                state.isGroupsOffline ||
+                state.isRouteOffline ||
+                state.hasBusUpdateError ||
+                groupsMissingAndIdle
+
+            if (needsRecovery) {
+                hasPendingConnectionRecovery = false
+                viewModelScope.launch {
+                    if (_uiState.value.busGroups == null && groupsLoadJob?.isActive != true) {
+                        loadBusGroups(forceNetwork = true)
+                    }
+                    attemptReconnection(isManual = false)
+                }
+            } else {
+                if (state.flatLines.isNotEmpty()) {
+                    triggerInitialRoutesSync(state.flatLines)
+                }
+                if (state.selectedLines.isNotEmpty()) {
+                    val fetchNow = pollingBackoffPolicy.shouldFetchOnResume()
+                    restartActiveBusesPolling(fetchImmediately = fetchNow)
+                }
+            }
+        } else {
+            hasPendingConnectionRecovery = true
+        }
+    }
+
+    fun onMapStop() {
+        if (!isForegroundActive && busPollingJob == null && syncJob == null && !locationTracker.isTracking()) {
+            return
+        }
+        isForegroundActive = false
+        busPollingJob?.cancel()
+        busPollingJob = null
+        reconnectionJob?.cancel()
+        reconnectionJob = null
+        syncJob?.cancel()
+        syncJob = null
+        stopLocationUpdates()
+        _uiState.update {
+            it.copy(
+                isLoadingBuses = false,
+                isSyncingStops = false,
+                syncProgressText = null
+            )
+        }
+    }
+
     private fun setupNetworkCallback() {
         try {
             val callback = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
-                    if (isOfflineMode()) {
-                        viewModelScope.launch {
-                            attemptReconnection(isManual = false)
-                        }
+                    val wasDisconnected = !lastKnownNetworkAvailable
+                    lastKnownNetworkAvailable = true
+                    _uiState.update { it.copy(isNetworkAvailable = true) }
+
+                    val currentState = _uiState.value
+                    val shouldRecover = wasDisconnected ||
+                        currentState.isGroupsOffline ||
+                        currentState.isRouteOffline ||
+                        currentState.hasBusUpdateError
+
+                    if (!shouldRecover) return
+
+                    if (!isForegroundActive) {
+                        hasPendingConnectionRecovery = true
+                        return
+                    }
+
+                    viewModelScope.launch {
+                        attemptReconnection(isManual = false)
                     }
                 }
 
                 override fun onLost(network: Network) {
+                    if (isNetworkAvailable()) return
+                    lastKnownNetworkAvailable = false
+                    hasPendingConnectionRecovery = true
                     busPollingJob?.cancel()
-                    _uiState.update { it.copy(isLoadingBuses = false) }
+                    busPollingJob = null
+                    syncJob?.cancel()
+                    syncJob = null
+                    _uiState.update { state ->
+                        val noNetMsg = if (state.selectedLines.isNotEmpty()) {
+                            getApplication<Application>().getString(R.string.map_no_internet_buses)
+                        } else null
+                        state.copy(
+                            isNetworkAvailable = false,
+                            isLoadingBuses = false,
+                            isSyncingStops = false,
+                            syncProgressText = null,
+                            hasBusUpdateError = state.selectedLines.isNotEmpty(),
+                            busesErrorMessage = noNetMsg
+                        )
+                    }
                 }
             }
             val request = NetworkRequest.Builder()
@@ -392,8 +536,18 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
 
     suspend fun attemptReconnection(isManual: Boolean) {
         if (reconnectionJob?.isActive == true) return
-        val job = viewModelScope.launch {
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
             if (!isNetworkAvailable()) {
+                _uiState.update { state ->
+                    state.copy(
+                        isNetworkAvailable = false,
+                        isLoadingBuses = false,
+                        hasBusUpdateError = state.selectedLines.isNotEmpty(),
+                        busesErrorMessage = if (state.selectedLines.isNotEmpty()) {
+                            getApplication<Application>().getString(R.string.map_no_internet_buses)
+                        } else null
+                    )
+                }
                 if (isManual) {
                     val msg = getApplication<Application>().getString(R.string.map_no_active_network)
                     showFeedbackMessage(msg)
@@ -402,40 +556,61 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
 
-            _uiState.update { it.copy(isLoadingBuses = true) }
+            val wasOfflineOrErrored = _uiState.value.isGroupsOffline ||
+                _uiState.value.isRouteOffline ||
+                _uiState.value.hasBusUpdateError ||
+                !_uiState.value.isNetworkAvailable
 
-            val groupsResult = runCatching { repository.getBusGroups(forceNetwork = true) }.getOrNull()
-            val groupsSuccess = groupsResult != null && groupsResult.isSuccess && !groupsResult.getOrThrow().isFromCache
+            _uiState.update { it.copy(isNetworkAvailable = true, isLoadingBuses = _uiState.value.selectedLines.isNotEmpty()) }
 
-            if (!groupsSuccess) {
-                _uiState.update { it.copy(isLoadingBuses = false) }
-                if (isManual) {
-                    val msg = getApplication<Application>().getString(R.string.map_no_active_network)
-                    showFeedbackMessage(msg)
-                    showStopToast(msg)
+            if (_uiState.value.busGroups == null || _uiState.value.isGroupsOffline) {
+                val groupsResult = repository.getBusGroups(forceNetwork = true)
+                val groupsSuccess = groupsResult.isSuccess && !groupsResult.getOrThrow().isFromCache
+
+                if (!groupsSuccess) {
+                    val err = groupsResult.exceptionOrNull()
+                    pollingBackoffPolicy.recordFailure()
+                    _uiState.update { state ->
+                        state.copy(
+                            isLoadingBuses = false,
+                            hasBusUpdateError = state.selectedLines.isNotEmpty(),
+                            busesErrorMessage = if (state.selectedLines.isNotEmpty()) {
+                                SaetaApiErrorParser.formatUserMessage(err)
+                            } else null
+                        )
+                    }
+                    if (isManual) {
+                        val msg = SaetaApiErrorParser.formatUserMessage(err)
+                        showFeedbackMessage(msg)
+                        showStopToast(msg)
+                    }
+                    return@launch
                 }
-                return@launch
+
+                val gRes = groupsResult.getOrThrow()
+                val cats = gRes.rootGroup.extractCategories()
+
+                _uiState.update { state ->
+                    val filtered = filterLines(gRes.flatLines, state.searchQuery)
+                    state.copy(
+                        busGroups = gRes.rootGroup,
+                        categories = cats,
+                        flatLines = gRes.flatLines,
+                        filteredLines = filtered,
+                        isGroupsOffline = false
+                    )
+                }
             }
 
-            val gRes = groupsResult.getOrThrow()
-            val cats = gRes.rootGroup.extractCategories()
-
-            _uiState.update { state ->
-                val filtered = filterLines(gRes.flatLines, state.searchQuery)
-                state.copy(
-                    busGroups = gRes.rootGroup,
-                    categories = cats,
-                    flatLines = gRes.flatLines,
-                    filteredLines = filtered,
-                    isGroupsOffline = false
-                )
-            }
-
-            // Re-fetch routes for currently selected active lines with forceNetwork = true
+            // Re-fetch routes only for selected lines that fell back to offline cache or failed to load
             val currentLines = _uiState.value.selectedLines
             for (line in currentLines) {
-                val routeRes = runCatching { repository.getBusRoute(line.codLinea, forceNetwork = true) }.getOrNull()
-                if (routeRes != null && routeRes.isSuccess && !routeRes.getOrThrow().isFromCache) {
+                val existingData = _uiState.value.activeLines[line.codLinea]
+                val needsRouteRefresh = existingData == null || existingData.isRouteOffline || existingData.routeNodes.isEmpty()
+                if (!needsRouteRefresh) continue
+
+                val routeRes = repository.getBusRoute(line.codLinea, forceNetwork = true)
+                if (routeRes.isSuccess && !routeRes.getOrThrow().isFromCache) {
                     val nodes = routeRes.getOrThrow().nodes
                     _uiState.update { state ->
                         val lineData = state.activeLines[line.codLinea]
@@ -453,52 +628,92 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
                 state.copy(
                     routeNodes = if (allNodes.isNotEmpty()) allNodes else state.routeNodes,
                     isRouteOffline = anyRouteOffline,
-                    isLoadingBuses = false
+                    isLoadingBuses = false,
+                    hasBusUpdateError = false,
+                    busesErrorMessage = null
                 )
             }
 
-            val netFoundMsg = getApplication<Application>().getString(R.string.map_network_found)
-            showFeedbackMessage(netFoundMsg)
-            showStopToast(netFoundMsg)
+            pollingBackoffPolicy.reset()
+            hasPendingConnectionRecovery = false
 
-            // Re-enter online mode: restart active buses polling and immediately fetch active buses
-            restartActiveBusesPolling()
-            fetchActiveBusesForAllLines()
+            if (isManual || wasOfflineOrErrored) {
+                val netFoundMsg = getApplication<Application>().getString(R.string.map_network_found)
+                showFeedbackMessage(netFoundMsg)
+                showStopToast(netFoundMsg)
+            }
+
+            if (isForegroundActive) {
+                val flatLines = _uiState.value.flatLines
+                if (flatLines.isNotEmpty()) {
+                    triggerInitialRoutesSync(flatLines)
+                }
+                if (_uiState.value.selectedLines.isNotEmpty()) {
+                    restartActiveBusesPolling(fetchImmediately = true)
+                }
+            }
         }
         reconnectionJob = job
+        job.start()
         job.join()
     }
 
-    private fun restartActiveBusesPolling() {
+    private fun restartActiveBusesPolling(fetchImmediately: Boolean = true) {
         busPollingJob?.cancel()
+        busPollingJob = null
+
+        if (!isForegroundActive) return
         val lines = _uiState.value.selectedLines
         if (lines.isEmpty()) return
 
-        if (isOfflineMode()) {
-            _uiState.update { it.copy(isLoadingBuses = false) }
+        if (!isNetworkAvailable()) {
+            lastKnownNetworkAvailable = false
+            _uiState.update {
+                it.copy(
+                    isNetworkAvailable = false,
+                    isLoadingBuses = false,
+                    hasBusUpdateError = true,
+                    busesErrorMessage = getApplication<Application>().getString(R.string.map_no_internet_buses)
+                )
+            }
             return
         }
 
         busPollingJob = viewModelScope.launch {
-            while (isActive) {
-                if (isOfflineMode()) {
-                    _uiState.update { it.copy(isLoadingBuses = false) }
+            if (!fetchImmediately) {
+                delay(pollingBackoffPolicy.nextDelayMs())
+            }
+            while (isActive && isForegroundActive) {
+                if (!isNetworkAvailable()) {
+                    lastKnownNetworkAvailable = false
+                    _uiState.update {
+                        it.copy(
+                            isNetworkAvailable = false,
+                            isLoadingBuses = false,
+                            hasBusUpdateError = true,
+                            busesErrorMessage = getApplication<Application>().getString(R.string.map_no_internet_buses)
+                        )
+                    }
                     break
                 }
                 fetchActiveBusesForAllLines()
-                delay(10_000) // Poll every 10 seconds
+                delay(pollingBackoffPolicy.nextDelayMs())
             }
         }
     }
 
     fun refreshActiveBuses() {
         if (_uiState.value.selectedLines.isEmpty()) return
-        if (isOfflineMode()) {
+        if (_uiState.value.isLoadingBuses) return
+        if (!pollingBackoffPolicy.canRunManualRefresh()) return
+
+        if (!isNetworkAvailable() || _uiState.value.isGroupsOffline || _uiState.value.isRouteOffline) {
             viewModelScope.launch {
                 attemptReconnection(isManual = true)
             }
         } else {
-            restartActiveBusesPolling()
+            pollingBackoffPolicy.reset()
+            restartActiveBusesPolling(fetchImmediately = true)
         }
     }
 
@@ -506,20 +721,59 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
         val currentLines = _uiState.value.selectedLines
         if (currentLines.isEmpty()) return
 
-        _uiState.update { it.copy(isLoadingBuses = true, busesErrorMessage = null) }
+        if (!isNetworkAvailable()) {
+            lastKnownNetworkAvailable = false
+            _uiState.update {
+                it.copy(
+                    isNetworkAvailable = false,
+                    isLoadingBuses = false,
+                    hasBusUpdateError = true,
+                    busesErrorMessage = getApplication<Application>().getString(R.string.map_no_internet_buses)
+                )
+            }
+            return
+        }
+
+        _uiState.update { it.copy(isLoadingBuses = true) }
 
         val results = try {
             coroutineScope {
                 currentLines.map { line ->
                     async {
                         val res = runCatching { repository.getActiveBuses(line.codLinea) }
-                            .getOrElse { Result.failure(it) }
+                            .getOrElse { e ->
+                                if (e is CancellationException) throw e
+                                Result.failure(e)
+                            }
                         line.codLinea to res
                     }
                 }.awaitAll()
             }
+        } catch (e: CancellationException) {
+            _uiState.update { it.copy(isLoadingBuses = false) }
+            throw e
         } catch (e: Exception) {
             emptyList()
+        }
+
+        if (results.isEmpty()) {
+            _uiState.update { it.copy(isLoadingBuses = false) }
+            return
+        }
+
+        val successCount = results.count { it.second.isSuccess }
+        val failures = results.mapNotNull { it.second.exceptionOrNull() }
+
+        if (successCount > 0) {
+            pollingBackoffPolicy.recordSuccess()
+        } else {
+            pollingBackoffPolicy.recordFailure()
+        }
+
+        val netStillAvailable = isNetworkAvailable()
+        lastKnownNetworkAvailable = netStillAvailable
+        if (!netStillAvailable) {
+            hasPendingConnectionRecovery = true
         }
 
         _uiState.update { state ->
@@ -536,12 +790,22 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
             val allNodes = updatedMap.values.flatMap { it.routeNodes }
             val liveDetails = computeLiveDetails(allBuses, allNodes)
 
+            val errorMsg: String? = when {
+                successCount == results.size -> null
+                !netStillAvailable -> getApplication<Application>().getString(R.string.map_no_internet_buses)
+                successCount == 0 -> SaetaApiErrorParser.formatUserMessage(failures.firstOrNull())
+                allBuses.isEmpty() -> SaetaApiErrorParser.formatUserMessage(failures.firstOrNull())
+                else -> getApplication<Application>().getString(R.string.map_buses_partial_error, allBuses.size)
+            }
+
             state.copy(
                 isLoadingBuses = false,
+                isNetworkAvailable = netStillAvailable,
                 activeLines = updatedMap,
                 activeBuses = allBuses,
                 busLiveDetails = liveDetails,
-                busesErrorMessage = null
+                hasBusUpdateError = errorMsg != null,
+                busesErrorMessage = errorMsg
             )
         }
     }
@@ -616,6 +880,7 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
     fun isLocationProviderEnabled(): Boolean = locationTracker.isProviderEnabled()
 
     fun requestUserLocation(onLocationReady: ((Location) -> Unit)? = null) {
+        if (onLocationReady == null && locationTracker.isTracking()) return
         locationTracker.requestLocationUpdates(
             onLocationChanged = { loc ->
                 setUserLocationInternal(loc)
@@ -777,6 +1042,7 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
     private var syncJob: Job? = null
 
     private fun triggerInitialRoutesSync(lines: List<FlatBusLine>) {
+        if (!isForegroundActive || !isNetworkAvailable()) return
         if (syncJob?.isActive == true || lines.isEmpty()) return
         val cachedCount = repository.getCachedRoutesCount()
         if (cachedCount >= lines.size) return // All routes already cached and stops indexed
@@ -788,12 +1054,15 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
                     syncProgressText = "Sincronizando paradas offline ($cachedCount/${lines.size})..."
                 )
             }
-            repository.syncAllBusRoutes(lines) { current, total ->
+            val syncResult = repository.syncAllBusRoutes(lines) { current, total ->
                 _uiState.update {
                     it.copy(
                         syncProgressText = "Sincronizando paradas offline ($current/$total)..."
                     )
                 }
+            }
+            if (syncResult.isFailure) {
+                hasPendingConnectionRecovery = true
             }
             _uiState.update {
                 it.copy(
@@ -839,14 +1108,11 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
 
     override fun onCleared() {
         super.onCleared()
-        busPollingJob?.cancel()
-        syncJob?.cancel()
+        onMapStop()
         stopToastJob?.cancel()
-        reconnectionJob?.cancel()
         networkCallback?.let {
             try { connectivityManager.unregisterNetworkCallback(it) } catch (_: Exception) {}
             networkCallback = null
         }
-        stopLocationUpdates()
     }
 }

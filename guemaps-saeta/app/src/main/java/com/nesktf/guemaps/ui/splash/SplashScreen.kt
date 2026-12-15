@@ -20,7 +20,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.nesktf.guemaps.R
 
@@ -41,7 +40,7 @@ fun SplashScreen(
                 verticalArrangement = Arrangement.Center
             ) {
                 Image(
-                    painter = painterResource(id = R.drawable.pic_guemaps),
+                    painter = painterResource(id = R.drawable.logo_mi_bondi),
                     contentDescription = stringResource(id = R.string.splash_app_icon_desc),
                     modifier = Modifier.size(216.dp)
                 )
@@ -67,17 +66,6 @@ fun SplashScreen(
                     )
                 }
             }
-
-            // Bottom Center: Text "Güemaps"
-            Text(
-                text = stringResource(id = R.string.splash_brand_name),
-                style = MaterialTheme.typography.headlineMedium,
-                fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.onBackground,
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(bottom = 48.dp)
-            )
         }
     }
 }

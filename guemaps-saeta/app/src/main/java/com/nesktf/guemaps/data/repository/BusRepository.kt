@@ -1,19 +1,30 @@
 package com.nesktf.guemaps.data.repository
 
-import com.nesktf.guemaps.data.local.GuemapsDatabase
+import com.nesktf.guemaps.data.local.BusCacheDataSource
 import com.nesktf.guemaps.data.model.BusGroupNode
 import com.nesktf.guemaps.data.model.BusNode
 import com.nesktf.guemaps.data.model.BusPos
 import com.nesktf.guemaps.data.model.BusStopRecord
 import com.nesktf.guemaps.data.model.FlatBusLine
+import com.nesktf.guemaps.data.model.TarifaItem
 import com.nesktf.guemaps.data.remote.SaetaApiClient
+import com.nesktf.guemaps.data.remote.SaetaApiErrorParser
+import com.nesktf.guemaps.data.remote.SaetaApiException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 data class BusGroupsResult(
     val rootGroup: BusGroupNode,
@@ -28,55 +39,125 @@ data class BusRouteResult(
 
 class BusRepository(
     private val apiClient: SaetaApiClient,
-    private val database: GuemapsDatabase
+    private val database: BusCacheDataSource,
+    private val clock: () -> Long = { System.currentTimeMillis() }
 ) {
-
-    suspend fun getBusGroups(forceNetwork: Boolean = false): Result<BusGroupsResult> {
-        val networkResult = apiClient.fetchBusGroups()
-        if (networkResult.isSuccess) {
-            val response = networkResult.getOrThrow()
-            if (response.grupos != null) {
-                database.saveBusGroups(response)
-                val flat = response.grupos.flattenLines()
-                return Result.success(BusGroupsResult(response.grupos, flat, isFromCache = false))
-            }
-        }
-
-        // Network failed or returned invalid response, fallback to local SQLite cache
-        val cached = database.getCachedBusGroups()
-        if (cached?.grupos != null) {
-            val flat = cached.grupos.flattenLines()
-            if (flat.isNotEmpty()) {
-                return Result.success(BusGroupsResult(cached.grupos, flat, isFromCache = true))
-            }
-        }
-
-        return Result.failure(networkResult.exceptionOrNull() ?: Exception("Error al cargar líneas"))
+    companion object {
+        const val GROUPS_FRESHNESS_MS = 60_000L
+        const val ROUTE_FRESHNESS_MS = 6L * 60L * 60L * 1000L // 6 hours
+        const val ACTIVE_BUSES_DEDUP_MS = 1_000L
+        const val MAX_CONSECUTIVE_SYNC_FAILURES = 3
     }
 
-    suspend fun getBusRoute(lineId: String, forceNetwork: Boolean = false): Result<BusRouteResult> {
-        val networkResult = apiClient.fetchBusRoute(lineId)
-        if (networkResult.isSuccess) {
-            val response = networkResult.getOrThrow()
-            val nodes = response.nodos ?: emptyList()
-            if (nodes.isNotEmpty()) {
-                database.saveBusRoute(lineId, response)
+    private val groupsMutex = Mutex()
+    private val routeMutexes = ConcurrentHashMap<String, Mutex>()
+    private val activeBusesMutexes = ConcurrentHashMap<String, Mutex>()
+    private val recentActiveBuses = ConcurrentHashMap<String, Pair<Long, List<BusPos>>>()
+
+    private fun routeMutexFor(lineId: String): Mutex =
+        routeMutexes.getOrPut(lineId) { Mutex() }
+
+    private fun activeBusesMutexFor(lineId: String): Mutex =
+        activeBusesMutexes.getOrPut(lineId) { Mutex() }
+
+    suspend fun getBusGroups(forceNetwork: Boolean = false): Result<BusGroupsResult> = withContext(Dispatchers.IO) {
+        groupsMutex.withLock {
+            if (!forceNetwork) {
+                val updatedAt = database.getCachedBusGroupsUpdatedAt()
+                if (updatedAt != null && (clock() - updatedAt) < GROUPS_FRESHNESS_MS) {
+                    val cached = database.getCachedBusGroups()
+                    if (cached?.grupos != null) {
+                        val flat = cached.grupos.flattenLines()
+                        if (flat.isNotEmpty()) {
+                            return@withLock Result.success(
+                                BusGroupsResult(cached.grupos, flat, isFromCache = false)
+                            )
+                        }
+                    }
+                }
             }
-            return Result.success(BusRouteResult(nodes, isFromCache = false))
-        }
 
-        // Fallback to cache if network failed
-        val cached = database.getCachedBusRoute(lineId)
-        if (cached?.nodos != null && cached.nodos.isNotEmpty()) {
-            return Result.success(BusRouteResult(cached.nodos, isFromCache = true))
-        }
+            val networkResult = apiClient.fetchBusGroups()
+            if (networkResult.isSuccess) {
+                val response = networkResult.getOrThrow()
+                if (response.grupos != null) {
+                    database.saveBusGroups(response)
+                    val flat = response.grupos.flattenLines()
+                    return@withLock Result.success(
+                        BusGroupsResult(response.grupos, flat, isFromCache = false)
+                    )
+                }
+            }
 
-        return Result.failure(networkResult.exceptionOrNull() ?: Exception("Error al cargar recorrido"))
+            // Network or API failed or returned invalid response: fallback to local SQLite cache
+            val cached = database.getCachedBusGroups()
+            if (cached?.grupos != null) {
+                val flat = cached.grupos.flattenLines()
+                if (flat.isNotEmpty()) {
+                    return@withLock Result.success(
+                        BusGroupsResult(cached.grupos, flat, isFromCache = true)
+                    )
+                }
+            }
+
+            Result.failure(
+                networkResult.exceptionOrNull()
+                    ?: SaetaApiException.InvalidResponse("Error al cargar líneas")
+            )
+        }
     }
 
-    suspend fun getActiveBuses(lineId: String): Result<List<BusPos>> {
-        val networkResult = apiClient.fetchActiveBuses(lineId)
-        return networkResult.map { it.posiciones ?: emptyList() }
+    suspend fun getBusRoute(lineId: String, forceNetwork: Boolean = false): Result<BusRouteResult> = withContext(Dispatchers.IO) {
+        routeMutexFor(lineId).withLock {
+            if (!forceNetwork) {
+                val updatedAt = database.getCachedBusRouteUpdatedAt(lineId)
+                if (updatedAt != null && (clock() - updatedAt) < ROUTE_FRESHNESS_MS) {
+                    val cached = database.getCachedBusRoute(lineId)
+                    if (cached?.nodos != null && cached.nodos.isNotEmpty()) {
+                        return@withLock Result.success(
+                            BusRouteResult(cached.nodos, isFromCache = false)
+                        )
+                    }
+                }
+            }
+
+            val networkResult = apiClient.fetchBusRoute(lineId)
+            if (networkResult.isSuccess) {
+                val response = networkResult.getOrThrow()
+                val nodes = response.nodos ?: emptyList()
+                if (nodes.isNotEmpty()) {
+                    database.saveBusRoute(lineId, response)
+                }
+                return@withLock Result.success(BusRouteResult(nodes, isFromCache = false))
+            }
+
+            // Fallback to cache if network/API failed
+            val cached = database.getCachedBusRoute(lineId)
+            if (cached?.nodos != null && cached.nodos.isNotEmpty()) {
+                return@withLock Result.success(BusRouteResult(cached.nodos, isFromCache = true))
+            }
+
+            Result.failure(
+                networkResult.exceptionOrNull()
+                    ?: SaetaApiException.InvalidResponse("Error al cargar recorrido")
+            )
+        }
+    }
+
+    suspend fun getActiveBuses(lineId: String): Result<List<BusPos>> = withContext(Dispatchers.IO) {
+        activeBusesMutexFor(lineId).withLock {
+            val recent = recentActiveBuses[lineId]
+            if (recent != null && (clock() - recent.first) < ACTIVE_BUSES_DEDUP_MS) {
+                return@withLock Result.success(recent.second)
+            }
+
+            val networkResult = apiClient.fetchActiveBuses(lineId)
+            networkResult.map { response ->
+                val positions = response.posiciones ?: emptyList()
+                recentActiveBuses[lineId] = clock() to positions
+                positions
+            }
+        }
     }
 
     fun searchBusStops(query: String, limit: Int = 60): List<BusStopRecord> {
@@ -96,6 +177,7 @@ class BusRepository(
     /**
      * Downloads and stores routes and stops for all lines that are not yet cached.
      * Invokes onProgress(currentCached, totalLines) after each line is processed.
+     * Aborts early if repeated connectivity or service failures occur.
      */
     suspend fun syncAllBusRoutes(
         lines: List<FlatBusLine>,
@@ -113,13 +195,24 @@ class BusRepository(
             }
 
             var newRoutesSynced = 0
+            val consecutiveFailures = AtomicInteger(0)
+            val lastAbortError = AtomicReference<Throwable?>(null)
             val semaphore = Semaphore(3)
+
             val jobs = toSync.map { line ->
                 async {
                     semaphore.withPermit {
+                        currentCoroutineContext().ensureActive()
+                        if (consecutiveFailures.get() >= MAX_CONSECUTIVE_SYNC_FAILURES) {
+                            return@withPermit
+                        }
+
                         try {
-                            val net = apiClient.fetchBusRoute(line.codLinea)
+                            val net = routeMutexFor(line.codLinea).withLock {
+                                apiClient.fetchBusRoute(line.codLinea)
+                            }
                             if (net.isSuccess) {
+                                consecutiveFailures.set(0)
                                 val resp = net.getOrThrow()
                                 if (resp.nodos != null && resp.nodos.isNotEmpty()) {
                                     database.saveBusRoute(line.codLinea, resp)
@@ -127,9 +220,20 @@ class BusRepository(
                                         newRoutesSynced++
                                     }
                                 }
+                            } else {
+                                val err = net.exceptionOrNull()
+                                if (err != null && (SaetaApiErrorParser.isConnectivityFailure(err) || err is SaetaApiException.ServiceError)) {
+                                    consecutiveFailures.incrementAndGet()
+                                    lastAbortError.set(err)
+                                }
                             }
-                        } catch (_: Exception) {
-                            // Non-fatal, continue with other routes
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            if (SaetaApiErrorParser.isConnectivityFailure(e)) {
+                                consecutiveFailures.incrementAndGet()
+                                lastAbortError.set(e)
+                            }
                         } finally {
                             synchronized(this@BusRepository) {
                                 currentCount++
@@ -141,13 +245,21 @@ class BusRepository(
                 }
             }
             jobs.awaitAll()
-            Result.success(newRoutesSynced)
+
+            val abortErr = lastAbortError.get()
+            if (consecutiveFailures.get() >= MAX_CONSECUTIVE_SYNC_FAILURES && abortErr != null) {
+                Result.failure(abortErr)
+            } else {
+                Result.success(newRoutesSynced)
+            }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            Result.failure(e)
+            Result.failure(SaetaApiErrorParser.classifyThrowable(e))
         }
     }
 
-    suspend fun getTarifas(forceNetwork: Boolean = false): Result<List<com.nesktf.guemaps.data.model.TarifaItem>> = withContext(Dispatchers.IO) {
+    suspend fun getTarifas(forceNetwork: Boolean = false): Result<List<TarifaItem>> = withContext(Dispatchers.IO) {
         val networkResult = apiClient.fetchConfig()
         if (networkResult.isSuccess) {
             val response = networkResult.getOrThrow()
@@ -163,7 +275,10 @@ class BusRepository(
             return@withContext Result.success(cached)
         }
 
-        Result.failure(networkResult.exceptionOrNull() ?: Exception("Error al cargar tarifas"))
+        Result.failure(
+            networkResult.exceptionOrNull()
+                ?: SaetaApiException.InvalidResponse("Error al cargar tarifas")
+        )
     }
 }
 

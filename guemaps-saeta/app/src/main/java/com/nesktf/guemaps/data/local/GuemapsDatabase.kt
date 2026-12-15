@@ -16,7 +16,7 @@ import com.nesktf.guemaps.data.model.computeRouteHash
 class GuemapsDatabase(
     context: Context,
     private val gson: Gson = Gson()
-) : SQLiteOpenHelper(context, DATABASE_NAME, null, DATABASE_VERSION) {
+) : SQLiteOpenHelper(context, DATABASE_NAME, null, DATABASE_VERSION), BusCacheDataSource {
 
     companion object {
         const val DATABASE_NAME = "guemaps.db"
@@ -149,7 +149,7 @@ class GuemapsDatabase(
 
     // --- Bus Groups Cache ---
 
-    fun saveBusGroups(response: BusGroupsResponse) {
+    override fun saveBusGroups(response: BusGroupsResponse) {
         val db = writableDatabase
         val values = ContentValues().apply {
             put(COL_BG_ID, 1)
@@ -159,7 +159,7 @@ class GuemapsDatabase(
         db.insertWithOnConflict(TABLE_BUS_GROUPS, null, values, SQLiteDatabase.CONFLICT_REPLACE)
     }
 
-    fun getCachedBusGroups(): BusGroupsResponse? {
+    override fun getCachedBusGroups(): BusGroupsResponse? {
         val db = readableDatabase
         val cursor = db.query(
             TABLE_BUS_GROUPS,
@@ -181,6 +181,22 @@ class GuemapsDatabase(
             } else {
                 null
             }
+        }
+    }
+
+    override fun getCachedBusGroupsUpdatedAt(): Long? {
+        val db = readableDatabase
+        val cursor = db.query(
+            TABLE_BUS_GROUPS,
+            arrayOf(COL_BG_UPDATED_AT),
+            "$COL_BG_ID = ?",
+            arrayOf("1"),
+            null,
+            null,
+            null
+        )
+        return cursor.use {
+            if (it.moveToFirst()) it.getLong(0) else null
         }
     }
 
@@ -211,7 +227,12 @@ class GuemapsDatabase(
         val newHash = computeRouteHash(routeResponse)
         val oldHash = getStoredRouteHash(lineId)
         if (!oldHash.isNullOrEmpty() && oldHash == newHash) {
-            // Route stops have not changed; avoid rebuilding stops table
+            // Route stops have not changed; refresh updated_at timestamp without rebuilding stops table
+            val db = writableDatabase
+            val tsValues = ContentValues().apply {
+                put(COL_BR_UPDATED_AT, System.currentTimeMillis())
+            }
+            db.update(TABLE_BUS_ROUTES, tsValues, "$COL_BR_LINE_ID = ?", arrayOf(lineId))
             return false
         }
 
@@ -254,11 +275,11 @@ class GuemapsDatabase(
         }
     }
 
-    fun saveBusRoute(lineId: String, routeResponse: BusRouteResponse) {
+    override fun saveBusRoute(lineId: String, routeResponse: BusRouteResponse) {
         saveBusRouteAndSyncStops(lineId, routeResponse)
     }
 
-    fun getCachedBusRoute(lineId: String): BusRouteResponse? {
+    override fun getCachedBusRoute(lineId: String): BusRouteResponse? {
         val db = readableDatabase
         val cursor = db.query(
             TABLE_BUS_ROUTES,
@@ -283,7 +304,23 @@ class GuemapsDatabase(
         }
     }
 
-    fun searchBusStops(query: String, limit: Int = 60): List<BusStopRecord> {
+    override fun getCachedBusRouteUpdatedAt(lineId: String): Long? {
+        val db = readableDatabase
+        val cursor = db.query(
+            TABLE_BUS_ROUTES,
+            arrayOf(COL_BR_UPDATED_AT),
+            "$COL_BR_LINE_ID = ?",
+            arrayOf(lineId),
+            null,
+            null,
+            null
+        )
+        return cursor.use {
+            if (it.moveToFirst()) it.getLong(0) else null
+        }
+    }
+
+    override fun searchBusStops(query: String, limit: Int): List<BusStopRecord> {
         val clean = query.trim()
         if (clean.isBlank()) return emptyList()
         val db = readableDatabase
@@ -314,7 +351,7 @@ class GuemapsDatabase(
         return list
     }
 
-    fun getAllCachedRouteLineIds(): Set<String> {
+    override fun getAllCachedRouteLineIds(): Set<String> {
         val db = readableDatabase
         val cursor = db.query(
             TABLE_BUS_ROUTES,
@@ -334,13 +371,13 @@ class GuemapsDatabase(
         return set
     }
 
-    fun getCachedRoutesCount(): Int {
+    override fun getCachedRoutesCount(): Int {
         val db = readableDatabase
         val cursor = db.rawQuery("SELECT COUNT(*) FROM $TABLE_BUS_ROUTES", null)
         return cursor.use { if (it.moveToFirst()) it.getInt(0) else 0 }
     }
 
-    fun getCachedStopsCount(): Int {
+    override fun getCachedStopsCount(): Int {
         val db = readableDatabase
         val cursor = db.rawQuery("SELECT COUNT(*) FROM $TABLE_BUS_STOPS", null)
         return cursor.use { if (it.moveToFirst()) it.getInt(0) else 0 }
@@ -446,7 +483,7 @@ class GuemapsDatabase(
 
     // --- Tarifas Cache ---
 
-    fun saveTarifas(tarifas: List<TarifaItem>) {
+    override fun saveTarifas(tarifas: List<TarifaItem>) {
         val db = writableDatabase
         val values = ContentValues().apply {
             put(COL_TC_ID, 1)
@@ -456,7 +493,7 @@ class GuemapsDatabase(
         db.insertWithOnConflict(TABLE_TARIFAS, null, values, SQLiteDatabase.CONFLICT_REPLACE)
     }
 
-    fun getCachedTarifas(): List<TarifaItem>? {
+    override fun getCachedTarifas(): List<TarifaItem>? {
         val db = readableDatabase
         val cursor = db.query(
             TABLE_TARIFAS,

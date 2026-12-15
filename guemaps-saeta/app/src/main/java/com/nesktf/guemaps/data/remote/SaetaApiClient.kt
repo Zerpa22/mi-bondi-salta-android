@@ -13,6 +13,7 @@ import com.nesktf.guemaps.data.model.CardBalanceResponse
 import com.nesktf.guemaps.data.model.ConfigResponse
 import com.nesktf.guemaps.data.model.MonederoWrapper
 import com.nesktf.guemaps.data.model.MonederoWrapperDeserializer
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.Cookie
@@ -51,8 +52,11 @@ class InMemoryCookieJar : CookieJar {
 
 class SaetaApiClient(
     private val client: OkHttpClient = createDefaultClient(),
-    private val gson: Gson = createDefaultGson()
+    private val gson: Gson = createDefaultGson(),
+    private val baseUrl: String = BASE_URL
 ) {
+    private val apiRestUrl: String = "${baseUrl.trimEnd('/')}/rest"
+
     companion object {
         const val BASE_URL = "https://salta.miredbus.com.ar"
         const val API_REST_URL = "$BASE_URL/rest"
@@ -81,69 +85,77 @@ class SaetaApiClient(
         }
     }
 
-    suspend fun fetchBusGroups(): Result<BusGroupsResponse> = withContext(Dispatchers.IO) {
-        try {
-            val request = Request.Builder()
-                .url("$API_REST_URL/gruposLineas")
-                .get()
-                .build()
+    private fun <T> executeJsonGet(
+        url: String,
+        clazz: Class<T>,
+        errorCodeExtractor: (T) -> Int
+    ): Result<T> {
+        val request = Request.Builder()
+            .url(url)
+            .get()
+            .build()
 
-            val response = client.newCall(request).execute()
+        return client.newCall(request).execute().use { response ->
             if (!response.isSuccessful) {
-                return@withContext Result.failure(IOException("HTTP error code ${response.code}"))
+                return@use Result.failure(SaetaApiException.HttpError(response.code))
             }
 
             val body = response.body?.string()
-                ?: return@withContext Result.failure(IOException("Empty response body"))
+            if (body.isNullOrBlank()) {
+                return@use Result.failure(SaetaApiException.InvalidResponse("Respuesta vacía del servidor"))
+            }
 
-            val result = gson.fromJson(body, BusGroupsResponse::class.java)
-            Result.success(result)
+            val parsed = gson.fromJson(body, clazz)
+                ?: return@use Result.failure(SaetaApiException.InvalidResponse("Respuesta JSON nula del servidor"))
+
+            val serviceError = SaetaApiErrorParser.parseServiceError(errorCodeExtractor(parsed))
+            if (serviceError != null) {
+                return@use Result.failure(serviceError)
+            }
+
+            Result.success(parsed)
+        }
+    }
+
+    suspend fun fetchBusGroups(): Result<BusGroupsResponse> = withContext(Dispatchers.IO) {
+        try {
+            executeJsonGet(
+                url = "$apiRestUrl/gruposLineas",
+                clazz = BusGroupsResponse::class.java,
+                errorCodeExtractor = { it.error }
+            )
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            Result.failure(e)
+            Result.failure(SaetaApiErrorParser.classifyThrowable(e))
         }
     }
 
     suspend fun fetchBusRoute(lineId: String): Result<BusRouteResponse> = withContext(Dispatchers.IO) {
         try {
-            val request = Request.Builder()
-                .url("$API_REST_URL/rutaLinea/$lineId")
-                .get()
-                .build()
-
-            val response = client.newCall(request).execute()
-            if (!response.isSuccessful) {
-                return@withContext Result.failure(IOException("HTTP error code ${response.code}"))
-            }
-
-            val body = response.body?.string()
-                ?: return@withContext Result.failure(IOException("Empty response body"))
-
-            val result = gson.fromJson(body, BusRouteResponse::class.java)
-            Result.success(result)
+            executeJsonGet(
+                url = "$apiRestUrl/rutaLinea/$lineId",
+                clazz = BusRouteResponse::class.java,
+                errorCodeExtractor = { it.error }
+            )
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            Result.failure(e)
+            Result.failure(SaetaApiErrorParser.classifyThrowable(e))
         }
     }
 
     suspend fun fetchActiveBuses(lineId: String): Result<BusPosResponse> = withContext(Dispatchers.IO) {
         try {
-            val request = Request.Builder()
-                .url("$API_REST_URL/posicionesBuses/$lineId")
-                .get()
-                .build()
-
-            val response = client.newCall(request).execute()
-            if (!response.isSuccessful) {
-                return@withContext Result.failure(IOException("HTTP error code ${response.code}"))
-            }
-
-            val body = response.body?.string()
-                ?: return@withContext Result.failure(IOException("Empty response body"))
-
-            val result = gson.fromJson(body, BusPosResponse::class.java)
-            Result.success(result)
+            executeJsonGet(
+                url = "$apiRestUrl/posicionesBuses/$lineId",
+                clazz = BusPosResponse::class.java,
+                errorCodeExtractor = { it.error }
+            )
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            Result.failure(e)
+            Result.failure(SaetaApiErrorParser.classifyThrowable(e))
         }
     }
 
@@ -151,22 +163,25 @@ class SaetaApiClient(
         try {
             val msecs = System.currentTimeMillis()
             val request = Request.Builder()
-                .url("$BASE_URL/captcha.png?time=$msecs")
+                .url("${baseUrl.trimEnd('/')}/captcha.png?time=$msecs")
                 .get()
                 .build()
 
-            val response = client.newCall(request).execute()
-            if (!response.isSuccessful) {
-                return@withContext Result.failure(IOException("Failed to load captcha image: ${response.code}"))
+            client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    return@withContext Result.failure(IOException("Failed to load captcha image: ${response.code}"))
+                }
+
+                val inputStream = response.body?.byteStream()
+                    ?: return@withContext Result.failure(IOException("Empty captcha body"))
+
+                val bitmap = BitmapFactory.decodeStream(inputStream)
+                    ?: return@withContext Result.failure(IOException("Failed to decode captcha bitmap"))
+
+                Result.success(bitmap)
             }
-
-            val inputStream = response.body?.byteStream()
-                ?: return@withContext Result.failure(IOException("Empty captcha body"))
-
-            val bitmap = BitmapFactory.decodeStream(inputStream)
-                ?: return@withContext Result.failure(IOException("Failed to decode captcha bitmap"))
-
-            Result.success(bitmap)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -177,21 +192,25 @@ class SaetaApiClient(
             val cleanCard = cardNumber.trim()
             val cleanCaptcha = captcha.trim()
             val request = Request.Builder()
-                .url("$API_REST_URL/getSaldoCaptcha/$cleanCard/$cleanCaptcha")
+                .url("$apiRestUrl/getSaldoCaptcha/$cleanCard/$cleanCaptcha")
                 .get()
                 .build()
 
-            val response = client.newCall(request).execute()
-            if (!response.isSuccessful) {
-                return@withContext Result.failure(IOException("HTTP error code ${response.code}"))
+            client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    return@withContext Result.failure(IOException("HTTP error code ${response.code}"))
+                }
+
+                val body = response.body?.string()
+                    ?: return@withContext Result.failure(IOException("Empty response body"))
+
+                runCatching { android.util.Log.d("SaetaApiClient", "Card balance response: $body") }
+                val result = gson.fromJson(body, CardBalanceResponse::class.java)
+                    ?: return@withContext Result.failure(IOException("Empty card balance response"))
+                Result.success(result)
             }
-
-            val body = response.body?.string()
-                ?: return@withContext Result.failure(IOException("Empty response body"))
-
-            android.util.Log.d("SaetaApiClient", "Card balance response: $body")
-            val result = gson.fromJson(body, CardBalanceResponse::class.java)
-            Result.success(result)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -199,23 +218,15 @@ class SaetaApiClient(
 
     suspend fun fetchConfig(): Result<ConfigResponse> = withContext(Dispatchers.IO) {
         try {
-            val request = Request.Builder()
-                .url("$API_REST_URL/getConfiguracion")
-                .get()
-                .build()
-
-            val response = client.newCall(request).execute()
-            if (!response.isSuccessful) {
-                return@withContext Result.failure(IOException("HTTP error code ${response.code}"))
-            }
-
-            val body = response.body?.string()
-                ?: return@withContext Result.failure(IOException("Empty response body"))
-
-            val result = gson.fromJson(body, ConfigResponse::class.java)
-            Result.success(result)
+            executeJsonGet(
+                url = "$apiRestUrl/getConfiguracion",
+                clazz = ConfigResponse::class.java,
+                errorCodeExtractor = { it.error }
+            )
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            Result.failure(e)
+            Result.failure(SaetaApiErrorParser.classifyThrowable(e))
         }
     }
 }

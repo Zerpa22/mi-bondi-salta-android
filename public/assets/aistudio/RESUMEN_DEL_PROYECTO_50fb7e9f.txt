@@ -1,0 +1,421 @@
+# PROYECTO MI BONDI – DOCUMENTO DE TRASPASO Y PLAN DE DESARROLLO
+
+## 1. DESCRIPCIÓN GENERAL
+
+Estoy desarrollando una aplicación Android llamada **Mi Bondi**, orientada al seguimiento de colectivos urbanos y metropolitanos de Salta, Argentina.
+
+El proyecto parte del código fuente de Güemaps:
+https://github.com/nesktf/guemaps
+
+Güemaps está desarrollado en Kotlin y utiliza Jetpack Compose. La intención es reutilizar la mayor cantidad posible de código, infraestructura, API, modelos, repositorios y almacenamiento existentes, adaptando la aplicación a las necesidades de Mi Bondi.
+
+La aplicación es inicialmente de uso personal y de pruebas en mi propio teléfono Android. No estamos trabajando todavía en una publicación en Google Play.
+
+La aplicación debe tener una interfaz inspirada visualmente en la aplicación oficial SAETA, utilizando capturas proporcionadas por mí como referencia. No se pretende copiar su marca o logotipo.
+
+## 2. OBJETIVO PRINCIPAL
+
+La función principal será permitir que una persona seleccione una parada y reciba avisos automáticos cuando un colectivo que le interesa esté próximo a llegar.
+
+El funcionamiento deseado es:
+
+1. Abrir Mi Bondi.
+2. Consultar el mapa con los colectivos en circulación.
+3. Seleccionar una línea o un colectivo.
+4. Seleccionar manualmente una parada del mapa.
+5. Activar el seguimiento de ese colectivo o línea respecto de la parada elegida.
+6. La aplicación calcula la distancia y el tiempo estimado de llegada.
+7. El teléfono notifica al usuario aproximadamente a los 15 minutos, 5 minutos y entre 1 y 2 minutos antes de la llegada.
+8. El seguimiento debe continuar aunque la aplicación esté en segundo plano o el teléfono tenga la pantalla bloqueada.
+
+Se debe poder seguir más de una línea simultáneamente, conservando el límite de hasta cinco líneas que ya maneja Güemaps.
+
+## 3. IDENTIDAD VISUAL
+
+Nombre definitivo: **Mi Bondi**.
+
+La interfaz toma como referencia visual la aplicación oficial SAETA que el usuario tiene instalada en su teléfono.
+
+Características deseadas:
+
+- Mapa como elemento principal.
+- Barra superior azul.
+- Detalles y acentos naranjas.
+- Paneles blancos con esquinas redondeadas.
+- Recorridos claramente visibles.
+- Paradas con marcadores ámbar.
+- Colectivos representados mediante iconos azules con dirección de circulación.
+- Ubicación del usuario mediante un punto azul con halo.
+
+Paleta de referencia aproximada:
+- Azul principal: #2D5495.
+- Naranja: #E1601E y #FB5605.
+- Ámbar de paradas: #F7BA31.
+- Rojo de recorrido: #E50806.
+
+El nombre y el ícono de Mi Bondi ya fueron actualizados. También se modificó el README para retirar las secciones promocionales de créditos y donaciones, conservando los avisos de licencia y atribución correspondientes.
+
+No volver a diseñar estas partes sin una necesidad concreta.
+
+## 4. FUNCIONES QUE DEBE CONSERVAR
+
+### Mapa y colectivos
+- Mapa de Salta.
+- Recorridos de las líneas.
+- Posiciones de colectivos en tiempo real.
+- Dirección de circulación.
+- Número de interno, cuando esté disponible.
+- Ubicación del usuario.
+- Actualización periódica de posiciones.
+
+### Selección
+- Selección de líneas desde un selector.
+- Búsqueda de líneas.
+- Selección de hasta cinco líneas simultáneas.
+- Selector de categorías desplegables.
+- Selección manual de paradas desde el mapa.
+- Selección de colectivos tocando sus marcadores.
+
+### Detección de colectivos cercanos
+La aplicación deberá poder detectar líneas y paradas cercanas a la ubicación del usuario, sin obligarlo a seleccionar primero una línea.
+
+### Información breve
+Cuando se seleccione un colectivo, mostrar:
+- Línea.
+- Número de interno.
+- Distancia hasta la parada elegida.
+- Tiempo estimado de llegada.
+- Sentido de circulación.
+
+Evitar información innecesaria y tarjetas demasiado cargadas.
+
+### SALDO – FUNCIÓN PROTEGIDA
+
+La consulta de saldo de tarjeta debe conservarse.
+
+No eliminar ni alterar su funcionamiento, pantallas, modelos, repositorios, endpoints, CAPTCHA, cookies, tablas de base de datos ni recursos asociados.
+
+Es una función que debe seguir disponible durante todo el desarrollo.
+
+## 5. FUNCIONES QUE DECIDIMOS ELIMINAR
+
+La aplicación debe concentrarse en el mapa, el seguimiento de colectivos y la consulta de saldo.
+
+Se decidió eliminar:
+- Noticias.
+- Puntos de venta.
+- Favoritos de líneas.
+- QR y compartir.
+- Presets.
+- Pantalla Acerca de.
+- Aviso inicial.
+- Navegación inferior.
+
+El mapa debe ser la pantalla principal.
+
+SALDO no está incluido en esta lista de eliminaciones: se conserva obligatoriamente.
+
+## 6. DATOS Y ARQUITECTURA EXISTENTE
+
+La prioridad es reutilizar la infraestructura de Güemaps.
+
+La API conocida utiliza como base:
+
+https://salta.miredbus.com.ar/rest
+
+Entre las rutas identificadas en la auditoría original están:
+
+- gruposLineas
+- rutaLinea/{codLinea}
+- posicionesBuses/{codLinea}
+
+También existen otros endpoints utilizados por la aplicación original.
+
+Se deben estudiar los archivos existentes antes de modificar la arquitectura.
+
+Componentes relevantes identificados en la auditoría:
+- SaetaApiClient.kt
+- BusRepository.kt
+- BusModels.kt
+- MapViewModel.kt
+- MapScreen.kt
+- OsmMapView.kt
+- LocationTracker.kt
+- GuemapsDatabase.kt
+- MapPreferences.kt
+- AndroidManifest.xml
+- build.gradle.kts
+
+La aplicación utiliza Kotlin, Jetpack Compose, osmdroid, OkHttp, Gson y almacenamiento local SQLite, entre otras dependencias.
+
+No reconstruir la conexión con la API desde cero si ya existe una implementación funcional.
+
+No inventar endpoints ni estructuras JSON. Analizar las respuestas reales y los modelos existentes.
+
+## 7. PLAN DE DESARROLLO POR ETAPAS
+
+### ETAPA 0 – Investigación de datos reales
+
+Objetivo: resolver las incógnitas necesarias para desarrollar correctamente el estimador de llegada.
+
+Investigar:
+- Estructura real de las respuestas de la API.
+- Identificación de colectivos.
+- Coordenadas y orientación.
+- Estructura de recorridos.
+- Orden de paradas.
+- Diferencias entre sentidos de circulación.
+- Frecuencia y comportamiento de actualización.
+- Posibles errores y datos faltantes.
+
+Si no se puede consultar la API desde el entorno de desarrollo, incorporar temporalmente un registrador de respuestas reales en la aplicación y generar muestras JSON para pruebas.
+
+Esta etapa puede realizarse en paralelo con otras tareas. La Etapa 7 sí depende de contar con muestras reales suficientes.
+
+### ETAPA 1 – Base del proyecto
+
+Completada.
+
+Se creó un proyecto independiente, con repositorio Git e historial de cambios, manteniendo el paquete Kotlin original y utilizando un applicationId independiente.
+
+### ETAPA 2 – Identidad visual inicial
+
+Completada y probada.
+
+Se adaptaron:
+- Tema de colores.
+- Barra superior.
+- Colores de la interfaz.
+
+### ETAPA 3 – Selector de líneas
+
+Completada y recibida.
+
+Se extrajo el selector a un componente independiente y se implementaron categorías desplegables, conservando búsqueda y selección de líneas.
+
+### ETAPA 4 – Identidad visual del mapa
+
+Implementada en la entrega conjunta de Etapas 4 y 5.
+
+Incluye:
+- Recorridos y paleta de líneas.
+- Marcadores de paradas.
+- Marcadores de colectivos.
+- Ubicación del usuario.
+- Ajustes visuales del mapa.
+
+### ETAPA 5 – Limpieza de funciones
+
+Implementada en la misma entrega conjunta.
+
+Se retiraron las funciones que habíamos decidido eliminar, conservando SALDO y la infraestructura necesaria.
+
+### ACTUALIZACIÓN DE IDENTIDAD – MI BONDI
+
+Realizada posteriormente:
+- Nombre Mi Bondi.
+- Nuevo ícono.
+- README simplificado.
+
+La versión actual ya fue instalada y probada en un teléfono Android por el usuario. El funcionamiento general observado fue satisfactorio.
+
+### ETAPA 6 – Robustez de datos y ciclo de vida
+
+ES LA SIGUIENTE ETAPA A DESARROLLAR.
+
+Objetivos:
+
+1. Mejorar el tratamiento de errores de la API.
+2. Interpretar correctamente los campos de error disponibles.
+3. Implementar backoff cuando fallen las consultas.
+4. Evitar solicitudes excesivas.
+5. Pausar las consultas y el GPS cuando la aplicación no esté visible, según corresponda.
+6. Recuperar correctamente la actualización cuando la aplicación vuelve a primer plano.
+7. Diferenciar entre ausencia de colectivos y errores de conexión.
+8. Incorporar pruebas automatizadas de parseo de errores y comportamiento de red.
+
+Comprobar:
+- Activar y desactivar modo avión.
+- Recuperar conexión.
+- Poner la aplicación en segundo plano.
+- Verificar que no se mantenga actividad innecesaria de red o GPS.
+
+No romper el seguimiento que se implementará posteriormente.
+
+### ETAPA 7 – Motor de estimación de llegada
+
+Objetivo: calcular cuánto falta para que un colectivo llegue a una parada concreta.
+
+Crear componentes Kotlin independientes y testeables:
+
+**RouteProgress**
+- Ubicar el colectivo sobre el recorrido.
+- Identificar el progreso del colectivo.
+- Determinar en qué sentido circula.
+- Evitar confundir recorridos de ida y vuelta.
+
+**ArrivalEstimator**
+- Calcular distancia siguiendo el recorrido real y no únicamente en línea recta.
+- Estimar tiempo de llegada.
+- Considerar velocidad y progreso del colectivo.
+- Identificar si se acerca o se aleja de la parada.
+- Expresar un nivel de confianza de la estimación.
+
+**AlertPolicy**
+- Gestionar avisos de 15 minutos, 5 minutos y 1–2 minutos.
+- Evitar notificaciones duplicadas.
+- Tolerar saltos en los datos de posición.
+- Detectar cuándo corresponde rearmar una alerta.
+
+Reutilizar:
+- BusSpeedTracker.
+- calculateDistanceMeters.
+- BusPos.
+- BusNode.
+
+Crear tests unitarios con muestras reales de la API.
+
+No considerar válida una estimación basada únicamente en distancia recta y velocidad promedio.
+
+### ETAPA 8 – Selección avanzada e información
+
+**8.1 Paradas disponibles**
+Permitir visualizar y seleccionar paradas aunque no haya una línea previamente seleccionada.
+
+Reutilizar la base de datos local de paradas y recorridos.
+
+**8.2 Sentido y lado de parada**
+Distinguir paradas correspondientes a sentidos opuestos cuando los datos lo permitan.
+
+**8.3 Colectivos y líneas cercanas**
+Detectar líneas con paradas próximas a la ubicación del usuario, con una distancia orientativa de 400 metros.
+
+La detección debe ser eficiente y permitir solicitarla cuando el usuario lo necesite.
+
+**8.4 Tarjeta breve**
+Mostrar línea, interno, distancia, tiempo estimado y sentido.
+
+Probar:
+- Selección de una parada sin líneas elegidas.
+- Selección de colectivos.
+- Detección de líneas cercanas en distintos sectores de Salta.
+- Seguimiento de varias líneas.
+
+### ETAPA 9 – Segundo plano y notificaciones
+
+Es una de las etapas más importantes.
+
+Crear:
+- TrackingSession.
+- TrackingEngine.
+- TrackingService.
+- AlertNotifier.
+
+Objetivos:
+
+- Mantener el seguimiento aunque la aplicación esté en segundo plano.
+- Mantener el seguimiento con la pantalla bloqueada.
+- Consultar las posiciones con una frecuencia adaptativa.
+- Reutilizar el mismo motor de estimación de la pantalla y del servicio.
+- Emitir notificaciones al aproximarse el colectivo.
+- Evitar alertas repetidas.
+- Mantener un consumo razonable de batería.
+- Persistir la sesión de seguimiento cuando corresponda.
+
+Las notificaciones previstas son:
+- Aproximadamente 15 minutos.
+- Aproximadamente 5 minutos.
+- Entre 1 y 2 minutos.
+
+No utilizar el GPS del usuario en segundo plano para calcular la llegada: la parada seleccionada es un punto fijo.
+
+Revisar los requisitos actuales de Android para servicios en primer plano, permisos y restricciones de batería antes de elegir la implementación.
+
+Probar con pantalla bloqueada durante al menos 30 minutos y comprobar el comportamiento en Doze.
+
+### ETAPA 10 – Compatibilidad con smartwatch
+
+No se necesita desarrollar inicialmente una aplicación independiente para Wear OS.
+
+La intención es que las notificaciones normales del teléfono puedan reflejarse en el reloj emparejado.
+
+Las notificaciones de llegada deben ser descartables y compatibles con la distribución de notificaciones del reloj.
+
+Comprobar:
+- Vibración.
+- Visualización del aviso.
+- Descarte de la notificación.
+- Comportamiento al descartar en el teléfono o en el reloj.
+
+El modelo de reloj todavía debe confirmarse.
+
+### ETAPA 11 – Pruebas reales y ajustes
+
+Realizar pruebas en la calle con colectivos reales.
+
+Comparar el tiempo anunciado con el tiempo efectivo de llegada.
+
+Ajustar:
+- Intervalos de consulta.
+- Umbrales de notificación.
+- Correcciones temporales.
+- Estimación de velocidad.
+- Tolerancias del estimador.
+
+Realizar entre 5 y 10 viajes de prueba como mínimo, procurando probar distintos recorridos y sentidos.
+
+No incorporar historial de viajes a la aplicación.
+
+## 8. REGLAS IMPORTANTES PARA EL DESARROLLO
+
+1. Trabajar siempre sobre la última versión funcional del proyecto.
+2. Antes de modificar archivos, inspeccionar su contenido y dependencias.
+3. Reutilizar código existente siempre que sea posible.
+4. No reescribir componentes que ya funcionan sin una razón técnica.
+5. No eliminar SALDO ni alterar su funcionamiento.
+6. No inventar datos, endpoints ni campos de la API.
+7. Mantener el proyecto compilable en cada entrega.
+8. Agregar tests para la lógica nueva.
+9. No avanzar automáticamente a etapas posteriores sin que el usuario haya podido probar los cambios importantes.
+10. Evitar dividir tareas pequeñas en demasiadas entregas.
+11. Agrupar modificaciones relacionadas cuando sea seguro.
+12. Entregar siempre el proyecto completo actualizado, no solamente fragmentos de código.
+13. Mantener un registro de archivos creados, modificados y eliminados.
+14. Mantener historial de cambios y posibilidad de revertir modificaciones.
+15. Conservar la licencia GPLv3 y los avisos de atribución correspondientes al proyecto original y sus dependencias.
+
+## 9. ENTORNO DE PRUEBAS
+
+El usuario utiliza:
+- Android Studio en Windows.
+- Emulador MEmu para pruebas rápidas.
+- Un teléfono Android real para pruebas de campo.
+
+La aplicación ya fue ejecutada en MEmu y probada en el teléfono.
+
+La compilación debe poder realizarse desde Android Studio y mediante Gradle.
+
+El usuario necesita instrucciones claras para:
+- Ejecutar los tests.
+- Generar un APK.
+- Instalarlo en su teléfono.
+- Probar las funciones nuevas.
+
+## 10. SITUACIÓN ACTUAL Y PRÓXIMO OBJETIVO
+
+El desarrollo visual y la limpieza principal ya están realizados.
+
+La aplicación se llama Mi Bondi, tiene su propio ícono y conserva la función SALDO.
+
+La siguiente tarea es comenzar la **ETAPA 6 – Robustez de datos y ciclo de vida**.
+
+Antes de modificar código:
+- Analizar el ZIP actual del proyecto.
+- Verificar qué cambios de las etapas anteriores están presentes.
+- Identificar posibles diferencias con el plan.
+- No repetir etapas ya completadas.
+- Presentar un plan breve de implementación de la Etapa 6 y ejecutarlo sin volver a realizar una auditoría general innecesaria.
+
+El objetivo final es tener una aplicación Android funcional que permita seleccionar una parada, seguir colectivos reales y recibir avisos confiables antes de su llegada, incluso con el teléfono bloqueado.
+
+**Prioridad absoluta: construir sobre lo que ya funciona y avanzar sin perder tiempo ni funcionalidades.**

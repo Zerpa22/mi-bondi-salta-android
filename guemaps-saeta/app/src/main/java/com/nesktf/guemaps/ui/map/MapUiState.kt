@@ -59,6 +59,8 @@ data class MapUiState(
     val isLocatingUser: Boolean = false,
     val isSpeedCardExpanded: Boolean = true,
     val isLoadingBuses: Boolean = false,
+    val isNetworkAvailable: Boolean = true,
+    val hasBusUpdateError: Boolean = false,
     val busesErrorMessage: String? = null,
     val errorMessage: String? = null,
     val searchQuery: String = "",

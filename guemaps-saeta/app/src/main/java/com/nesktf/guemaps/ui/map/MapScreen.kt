@@ -182,17 +182,22 @@ fun MapScreen(
     }
 
     val lifecycleOwner = LocalLifecycleOwner.current
-    DisposableEffect(lifecycleOwner) {
+    DisposableEffect(lifecycleOwner, viewModel) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                if (viewModel.isLocationPermissionGranted() && viewModel.isLocationProviderEnabled()) {
-                    viewModel.requestUserLocation()
+            when (event) {
+                Lifecycle.Event.ON_START -> {
+                    viewModel.onMapStart()
                 }
+                Lifecycle.Event.ON_STOP -> {
+                    viewModel.onMapStop()
+                }
+                else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
+            viewModel.onMapStop()
         }
     }
 
@@ -231,8 +236,8 @@ fun MapScreen(
                 .padding(16.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            // Offline Warning Banner (Only visible when falling back to cache due to network failure)
-            if (state.isGroupsOffline || state.isRouteOffline) {
+            // Offline Warning Banner (Visible when network is lost or falling back to local cache)
+            if (!state.isNetworkAvailable || state.isGroupsOffline || state.isRouteOffline) {
                 Surface(
                     color = MaterialTheme.colorScheme.errorContainer,
                     shape = RoundedCornerShape(12.dp),
@@ -253,7 +258,11 @@ fun MapScreen(
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = stringResource(R.string.map_offline_mode),
+                            text = if (!state.isNetworkAvailable) {
+                                stringResource(R.string.map_no_internet_buses)
+                            } else {
+                                stringResource(R.string.map_offline_mode)
+                            },
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onErrorContainer
                         )
@@ -769,10 +778,15 @@ fun MapScreen(
                 }
             }
 
-            // Active buses toast
+            // Active buses toast (distinguishes connection/API errors from genuine 0 active buses)
             if (state.selectedLines.isNotEmpty() && !state.isLoadingRoute) {
+                val showErrorStyle = !state.isLoadingBuses && (state.hasBusUpdateError || state.busesErrorMessage != null || !state.isNetworkAvailable)
                 Surface(
-                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.95f),
+                    color = if (showErrorStyle) {
+                        MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.96f)
+                    } else {
+                        MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.95f)
+                    },
                     shape = RoundedCornerShape(20.dp),
                     shadowElevation = 4.dp
                 ) {
@@ -783,10 +797,20 @@ fun MapScreen(
                         val totalBuses = state.activeBuses.size
                         val rampBuses = state.activeBuses.count { it.vehiculoRampa }
                         val linesCount = state.selectedLines.size
+                        if (showErrorStyle) {
+                            Icon(
+                                imageVector = Icons.Default.CloudOff,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                        }
                         Text(
                             text = when {
                                 state.isLoadingBuses -> stringResource(R.string.map_updating_positions)
                                 state.busesErrorMessage != null -> state.busesErrorMessage ?: ""
+                                !state.isNetworkAvailable -> stringResource(R.string.map_no_internet_buses)
                                 totalBuses == 0 -> {
                                     val unitLine = if (linesCount == 1) stringResource(R.string.map_unit_line_singular) else stringResource(R.string.map_unit_line_plural)
                                     stringResource(R.string.map_no_active_buses, linesCount, unitLine)
@@ -802,7 +826,11 @@ fun MapScreen(
                                 }
                             },
                             style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            color = if (showErrorStyle) {
+                                MaterialTheme.colorScheme.onErrorContainer
+                            } else {
+                                MaterialTheme.colorScheme.onSecondaryContainer
+                            },
                             textAlign = androidx.compose.ui.text.style.TextAlign.Center
                         )
                     }
