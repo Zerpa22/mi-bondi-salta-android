@@ -1,0 +1,116 @@
+<resources>
+    <!-- App & Splash -->
+    <string name="app_name">Mi Bondi</string>
+    <string name="splash_brand_name">Mi Bondi</string>
+    <string name="splash_task_init">Iniciando aplicación…</string>
+    <string name="splash_task_routes">Cargando líneas y recorridos…</string>
+    <string name="splash_task_ready">Listo</string>
+    <string name="splash_app_icon_desc">Ícono de Mi Bondi</string>
+
+    <!-- Bottom Navigation -->
+    <string name="nav_balance">Saldo</string>
+    <string name="topbar_title_map">Mapa de Líneas</string>
+
+    <!-- Common Actions & Labels -->
+    <string name="action_back">Volver</string>
+    <string name="action_close">Cerrar</string>
+    <string name="action_retry">Reintentar</string>
+    <string name="action_clear">Limpiar</string>
+    <string name="action_about">Acerca de</string>
+    <string name="action_search">Buscar</string>
+    <string name="action_clear_search">Borrar búsqueda</string>
+    <string name="action_refresh">Actualizar</string>
+    <string name="action_center_map">Centrar en mapa</string>
+    <string name="action_reset_map">Restablecer mapa</string>
+    <string name="action_zoom_in">Acercar mapa</string>
+    <string name="action_zoom_out">Alejar mapa</string>
+    <string name="action_my_location">Mi ubicación</string>
+
+    <!-- Map Screen & Controls -->
+    <string name="map_search_placeholder">Buscar líneas o paradas…</string>
+    <string name="map_offline_mode">Modo sin conexión: visualizando datos guardados</string>
+    <string name="map_select_lines">Seleccionar Líneas</string>
+    <string name="map_active_lines_title">Líneas Activas (%1$d/%2$d)</string>
+    <string name="map_touch_to_add_lines">Toque aquí para agregar hasta 5 colectivos</string>
+    <string name="map_clear_all_lines">Limpiar todas las líneas</string>
+    <string name="map_add_line">Agregar línea</string>
+    <string name="map_remove_line">Quitar línea</string>
+    <string name="map_reload_buses">Recargar colectivos</string>
+    <string name="map_toggle_stops">Toggle Paradas</string>
+    <string name="map_select_nearest_stop">Seleccionar parada más cercana</string>
+    <string name="map_getting_gps">Obteniendo ubicación GPS…</string>
+    <string name="map_updating_positions">Actualizando posiciones…</string>
+    <string name="map_no_active_buses">No hay colectivos activos (%1$d %2$s)</string>
+    <string name="map_one_active_bus">1 colectivo activo en %1$d %2$s%3$s</string>
+    <string name="map_multiple_active_buses">%1$d colectivos activos en %2$d %3$s (%4$d con rampa ♿)</string>
+    <string name="map_with_ramp_suffix"> (con rampa ♿)</string>
+    <string name="map_unit_line_singular">línea</string>
+    <string name="map_unit_line_plural">líneas</string>
+    <string name="map_bus_does_not_pass_stop">Este colectivo no pasa por esta parada</string>
+    <string name="map_location_disabled">La ubicación está desactivada en tu dispositivo</string>
+    <string name="map_no_active_network">Usted no tiene una conexión de red activa</string>
+    <string name="map_network_found">Conexión de red encontrada</string>
+
+    <!-- Floating Bus Info Card -->
+    <string name="map_bus_card_calculating_stop">Calculando a tu parada…</string>
+    <string name="map_bus_card_gps_inactive_stop">GPS inactivo (distancia a tu parada)</string>
+    <string name="map_bus_card_gps_inactive_wait">GPS inactivo (tiempo de espera)</string>
+    <string name="map_bus_stopped">Colectivo detenido</string>
+    <string name="map_calculating_time">Calculando tiempo…</string>
+    <string name="map_arrives_in">Llega en %1$s (%2$s hs)</string>
+    <string name="map_arrival_hours_and_mins">%1$d %2$s y %3$d %4$s</string>
+    <string name="map_arrival_hours">%1$d %2$s</string>
+    <string name="map_arrival_mins">%1$d %2$s</string>
+    <string name="map_arrival_secs">%1$d %2$s</string>
+    <string name="map_time_hour_singular">hora</string>
+    <string name="map_time_hour_plural">horas</string>
+    <string name="map_time_min_singular">minuto</string>
+    <string name="map_time_min_plural">minutos</string>
+    <string name="map_time_sec_singular">segundo</string>
+    <string name="map_time_sec_plural">segundos</string>
+
+    <!-- Line Picker Bottom Sheet -->
+    <string name="line_picker_title">Seleccionar Líneas</string>
+    <string name="line_picker_selected_count">%1$d/5 seleccionadas</string>
+    <string name="line_picker_tab_active">Activas (%1$d)</string>
+    <string name="line_picker_tab_all">Todos</string>
+    <string name="line_picker_empty_search">No se encontraron líneas o paradas para \"%1$s\"</string>
+    <string name="line_picker_empty_active_title">No hay líneas activas seleccionadas</string>
+    <string name="line_picker_empty_active_desc">Seleccioná hasta 5 líneas para ver sus recorridos y colectivos en el mapa.</string>
+    <string name="line_picker_search_lines">Líneas (%1$d)</string>
+    <string name="line_picker_search_stops">Paradas (%1$d)</string>
+    <string name="line_picker_action_collapse">Colapsar</string>
+    <string name="line_picker_action_expand">Expandir</string>
+    <string name="line_picker_lines_count">%1$d líneas</string>
+
+    <!-- Balance Screen -->
+    <string name="balance_title">Consulta de Saldo</string>
+    <string name="balance_subtitle">Tarjeta de transporte SAETA</string>
+    <string name="balance_card_number_label">Número de tarjeta</string>
+    <string name="balance_card_icon_desc">Tarjeta</string>
+    <string name="balance_favorite_add">Guardar en favoritas</string>
+    <string name="balance_favorite_remove">Quitar de favoritas</string>
+    <string name="balance_favorites_prefix">Favoritas:</string>
+    <string name="balance_recents_prefix">Recientes:</string>
+    <string name="balance_security_check_title">Verificación de seguridad</string>
+    <string name="balance_captcha_no_image">Sin imagen</string>
+    <string name="balance_reload_captcha">Recargar captcha</string>
+    <string name="balance_captcha_code_label">Código de la imagen</string>
+    <string name="balance_captcha_desc">Captcha</string>
+    <string name="balance_warning_title">Atención</string>
+    <string name="balance_warning_text">Si usted ha realizado una recarga últimamente, por favor asegurese de haber utilizado su tarjeta en un colectivo antes de realizar una consulta.\nLos datos pueden tardar unas cuantas horas en refrescarse una vez utilizada la tarjeta, asegurese de revisar la fecha de última actualización.</string>
+    <string name="balance_check_button">Consultar Saldo</string>
+    <string name="balance_tarifas_title">Tarifas</string>
+    <string name="balance_tarifas_loading">Cargando tarifas vigentes…</string>
+    <string name="balance_tarifas_error">No se pudieron obtener las tarifas</string>
+    <string name="balance_dialog_title">Resultado de Saldo</string>
+    <string name="balance_dialog_card_prefix">Tarjeta #%1$s</string>
+    <string name="balance_dialog_status_unknown">DESCONOCIDO</string>
+    <string name="balance_dialog_type_prefix">Tipo: %1$s</string>
+    <string name="balance_dialog_default_wallet">Saldo</string>
+    <string name="balance_dialog_last_update">Última actualización: %1$s</string>
+    <string name="balance_error_invalid_card">El número de tarjeta no es válido</string>
+    <string name="balance_error_empty_captcha">Ingrese el código de la imagen</string>
+    <string name="balance_error_captcha_failed">El código de seguridad no coincide. Intente nuevamente.</string>
+
+</resources>

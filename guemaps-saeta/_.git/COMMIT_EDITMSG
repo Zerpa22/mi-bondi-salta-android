@@ -1,0 +1,5 @@
+Etapa 5.7: eliminar recursos sin uso tras la poda
+
+- 4 drawables (ic_atm, ic_store, pic_fumo, pic_gh_icon) y 109 textos por idioma (209 a 100).
+- Solo se borra lo que se usaba antes de la poda y ahora no usa nadie; Saldo y futuros textos de llegada se conservan.
+- Todos los recursos referenciados existen en ambos idiomas.
