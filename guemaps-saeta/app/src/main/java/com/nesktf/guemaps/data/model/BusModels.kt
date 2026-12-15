@@ -3,6 +3,10 @@ package com.nesktf.guemaps.data.model
 import android.location.Location
 import com.google.gson.JsonArray
 import com.google.gson.annotations.SerializedName
+import com.nesktf.guemaps.estimation.ApproachStatus
+import com.nesktf.guemaps.estimation.ArrivalEstimator
+import com.nesktf.guemaps.estimation.EstimationConfidence
+import com.nesktf.guemaps.estimation.IndexedRoute
 import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -382,7 +386,11 @@ data class BusLiveDetails(
     val nearestStopName: String? = null,
     val distanceToNearestStopMeters: Double? = null,
     val estimatedSecondsRemaining: Long? = null,
-    val estimatedArrivalEpochMs: Long? = null
+    val estimatedArrivalEpochMs: Long? = null,
+    val routeDistanceToStopMeters: Double? = null,
+    val approachStatus: ApproachStatus = ApproachStatus.UNKNOWN,
+    val estimationConfidence: EstimationConfidence = EstimationConfidence.NONE,
+    val directionLabel: String? = null
 ) {
     fun formatSpeed(): String {
         val spd = speedKmh ?: averageSpeedKmh
@@ -446,7 +454,9 @@ data class BusLiveDetails(
         return when {
             rel != null && abs != null -> "Llega en $rel ($abs)"
             rel != null -> "Llega en $rel"
-            (averageSpeedKmh ?: speedKmh) != null && (averageSpeedKmh ?: speedKmh)!! < 1.0 -> "Colectivo detenido"
+            approachStatus == ApproachStatus.PASSED_OR_MOVING_AWAY -> "Ya pasó la parada"
+            approachStatus == ApproachStatus.STATIONARY ||
+                ((averageSpeedKmh ?: speedKmh) != null && (averageSpeedKmh ?: speedKmh)!! < 1.0) -> "Colectivo detenido"
             else -> "Calculando tiempo..."
         }
     }
@@ -564,6 +574,13 @@ class BusSpeedTracker(
     }
 }
 
+private data class StopRef(
+    val lat: Double,
+    val lon: Double,
+    val name: String?,
+    val code: String?
+)
+
 fun computeBusLiveDetails(
     buses: List<BusPos>,
     allNodes: List<BusNode>,
@@ -571,12 +588,20 @@ fun computeBusLiveDetails(
     userLocation: Location? = null,
     selectedReferenceStop: MapBusStop? = null,
     now: Long = System.currentTimeMillis(),
-    arrivalTimeOffsetSeconds: Long = 120L
+    arrivalTimeOffsetSeconds: Long = 120L,
+    indexedRoute: IndexedRoute? = null,
+    arrivalEstimator: ArrivalEstimator? = null,
+    pruneSpeedTracker: Boolean = true
 ): Map<String, BusLiveDetails> {
     val stops = allNodes.filter { it.parada }
 
-    val (refStopLat, refStopLon, refStopName) = if (selectedReferenceStop != null) {
-        Triple(selectedReferenceStop.latitude, selectedReferenceStop.longitude, selectedReferenceStop.name.takeIf { it.isNotBlank() } ?: selectedReferenceStop.code)
+    val refStop: StopRef? = if (selectedReferenceStop != null) {
+        StopRef(
+            lat = selectedReferenceStop.latitude,
+            lon = selectedReferenceStop.longitude,
+            name = selectedReferenceStop.name.takeIf { it.isNotBlank() } ?: selectedReferenceStop.code,
+            code = selectedReferenceStop.code
+        )
     } else {
         val userNearestStop = if (userLocation != null && stops.isNotEmpty()) {
             stops.minByOrNull {
@@ -586,71 +611,122 @@ fun computeBusLiveDetails(
             }
         } else null
         if (userNearestStop != null) {
-            Triple(userNearestStop.latitud, userNearestStop.longitud, userNearestStop.descripcionParada?.takeIf { it.isNotBlank() } ?: userNearestStop.codigoParada)
+            StopRef(
+                lat = userNearestStop.latitud,
+                lon = userNearestStop.longitud,
+                name = userNearestStop.cleanDescripcionParada.takeIf { it.isNotBlank() } ?: userNearestStop.codigoParada,
+                code = userNearestStop.codigoParada
+            )
         } else {
-            Triple(null, null, null)
+            null
         }
     }
+
+    val stopLat = refStop?.lat
+    val stopLon = refStop?.lon
+    val stopName = refStop?.name
+    val stopCode = refStop?.code
 
     val detailsMap = mutableMapOf<String, BusLiveDetails>()
+    val useRouteEstimator = allNodes.size >= 2
 
-    buses.forEach { bus ->
-        val evaluation = speedTracker.processBusPosition(bus, now)
-        val speed = evaluation.instantSpeedKmh
-        val avgSpeed = evaluation.averageSpeedKmh
-
-        var userStopDist: Double? = null
-        var userStopName: String? = null
-        if (refStopLat != null && refStopLon != null) {
-            userStopDist = calculateDistanceMeters(bus.latitud, bus.longitud, refStopLat, refStopLon)
-            userStopName = refStopName
-        }
-
-        var busStopName: String? = null
-        var busStopDist: Double? = null
-        if (stops.isNotEmpty()) {
-            val nearestToBus = stops.minByOrNull {
-                val dLat = bus.latitud - it.latitud
-                val dLon = bus.longitud - it.longitud
-                dLat * dLat + dLon * dLon
-            }
-            if (nearestToBus != null) {
-                busStopName = nearestToBus.descripcionParada?.takeIf { it.isNotBlank() } ?: nearestToBus.codigoParada
-                busStopDist = calculateDistanceMeters(bus.latitud, bus.longitud, nearestToBus.latitud, nearestToBus.longitud)
-            }
-        }
-
-        var estimatedSeconds: Long? = null
-        var estimatedArrivalEpoch: Long? = null
-        if (userStopDist != null) {
-            if (userStopDist <= 25.0) {
-                estimatedSeconds = 0L
-                estimatedArrivalEpoch = now
+    if (useRouteEstimator) {
+        val route = indexedRoute ?: IndexedRoute(allNodes)
+        val estimator = arrivalEstimator ?: ArrivalEstimator(maxArrivalBufferSeconds = arrivalTimeOffsetSeconds)
+        val targetStop = if (stopLat != null && stopLon != null) {
+            if (selectedReferenceStop != null) {
+                estimator.resolveStop(route, selectedReferenceStop)
             } else {
-                val effectiveSpeed = avgSpeed ?: speed
-                if (effectiveSpeed != null && effectiveSpeed >= 1.0) {
-                    val speedMps = effectiveSpeed / 3.6
-                    val rawSecs = Math.round(userStopDist / speedMps)
-                    val totalSecs = rawSecs + arrivalTimeOffsetSeconds
-                    estimatedSeconds = totalSecs
-                    estimatedArrivalEpoch = now + (totalSecs * 1000L)
+                estimator.resolveStop(route, stopLat, stopLon, stopName, stopCode)
+            }
+        } else null
+
+        buses.forEach { bus ->
+            val estimate = estimator.estimate(
+                bus = bus,
+                route = route,
+                speedTracker = speedTracker,
+                targetStop = targetStop,
+                nowMs = now
+            )
+
+            var busStopName: String? = null
+            var busStopDist: Double? = null
+            if (stops.isNotEmpty()) {
+                val nearestToBus = stops.minByOrNull {
+                    val dLat = bus.latitud - it.latitud
+                    val dLon = bus.longitud - it.longitud
+                    dLat * dLat + dLon * dLon
+                }
+                if (nearestToBus != null) {
+                    busStopName = nearestToBus.cleanDescripcionParada.takeIf { it.isNotBlank() } ?: nearestToBus.codigoParada
+                    busStopDist = calculateDistanceMeters(bus.latitud, bus.longitud, nearestToBus.latitud, nearestToBus.longitud)
                 }
             }
-        }
 
-        detailsMap[bus.interno] = BusLiveDetails(
-            bus = bus,
-            speedKmh = speed,
-            averageSpeedKmh = avgSpeed,
-            userNearestStopName = userStopName,
-            distanceToUserStopMeters = userStopDist,
-            nearestStopName = busStopName ?: bus.proximaParada,
-            distanceToNearestStopMeters = busStopDist,
-            estimatedSecondsRemaining = estimatedSeconds,
-            estimatedArrivalEpochMs = estimatedArrivalEpoch
-        )
+            detailsMap[bus.interno] = BusLiveDetails(
+                bus = bus,
+                speedKmh = estimate.instantSpeedKmh,
+                averageSpeedKmh = estimate.averageSpeedKmh,
+                userNearestStopName = targetStop?.stopName ?: stopName,
+                distanceToUserStopMeters = estimate.distanceAlongRouteMeters ?: estimate.straightLineDistanceMeters,
+                nearestStopName = busStopName ?: estimate.nextStopName ?: bus.proximaParada,
+                distanceToNearestStopMeters = busStopDist,
+                estimatedSecondsRemaining = estimate.estimatedSecondsRemaining,
+                estimatedArrivalEpochMs = estimate.estimatedArrivalEpochMs,
+                routeDistanceToStopMeters = estimate.distanceAlongRouteMeters,
+                approachStatus = estimate.approachStatus,
+                estimationConfidence = estimate.confidence,
+                directionLabel = estimate.directionLabel
+            )
+        }
+        estimator.pruneExcept(buses.map { it.interno }.toSet())
+    } else {
+        buses.forEach { bus ->
+            val evaluation = speedTracker.processBusPosition(bus, now)
+            val speed = evaluation.instantSpeedKmh
+            val avgSpeed = evaluation.averageSpeedKmh
+
+            var userStopDist: Double? = null
+            var userStopName: String? = null
+            if (stopLat != null && stopLon != null) {
+                userStopDist = calculateDistanceMeters(bus.latitud, bus.longitud, stopLat, stopLon)
+                userStopName = stopName
+            }
+
+            var busStopName: String? = null
+            var busStopDist: Double? = null
+            if (stops.isNotEmpty()) {
+                val nearestToBus = stops.minByOrNull {
+                    val dLat = bus.latitud - it.latitud
+                    val dLon = bus.longitud - it.longitud
+                    dLat * dLat + dLon * dLon
+                }
+                if (nearestToBus != null) {
+                    busStopName = nearestToBus.cleanDescripcionParada.takeIf { it.isNotBlank() } ?: nearestToBus.codigoParada
+                    busStopDist = calculateDistanceMeters(bus.latitud, bus.longitud, nearestToBus.latitud, nearestToBus.longitud)
+                }
+            }
+
+            detailsMap[bus.interno] = BusLiveDetails(
+                bus = bus,
+                speedKmh = speed,
+                averageSpeedKmh = avgSpeed,
+                userNearestStopName = userStopName,
+                distanceToUserStopMeters = userStopDist,
+                nearestStopName = busStopName ?: bus.proximaParada,
+                distanceToNearestStopMeters = busStopDist,
+                estimatedSecondsRemaining = null,
+                estimatedArrivalEpochMs = null,
+                approachStatus = ApproachStatus.UNKNOWN,
+                estimationConfidence = EstimationConfidence.NONE
+            )
+        }
     }
-    speedTracker.pruneTrackersExcept(buses.map { it.interno }.toSet())
+
+    if (pruneSpeedTracker) {
+        speedTracker.pruneTrackersExcept(buses.map { it.interno }.toSet())
+    }
 
     return detailsMap
 }

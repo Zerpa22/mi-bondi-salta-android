@@ -43,6 +43,8 @@ import kotlinx.coroutines.launch
 import com.nesktf.guemaps.data.local.MapPreferences
 import com.nesktf.guemaps.data.model.calculateDistanceMeters
 import com.nesktf.guemaps.data.model.computeBusLiveDetails
+import com.nesktf.guemaps.estimation.ArrivalEstimator
+import com.nesktf.guemaps.estimation.IndexedRoute
 
 class MapViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -65,6 +67,8 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
     private val pollingBackoffPolicy = PollingBackoffPolicy()
     private var busPollingJob: Job? = null
     private val busSpeedTracker = com.nesktf.guemaps.data.model.BusSpeedTracker(bufferSize = SPEED_BUFFER_SIZE)
+    private val indexedRoutes = mutableMapOf<String, IndexedRoute>()
+    private val lineArrivalEstimators = mutableMapOf<String, ArrivalEstimator>()
     private val connectivityManager = application.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var reconnectionJob: Job? = null
@@ -140,6 +144,9 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
         busPollingJob?.cancel()
         busPollingJob = null
         pollingBackoffPolicy.reset()
+        indexedRoutes.clear()
+        lineArrivalEstimators.clear()
+        busSpeedTracker.clear()
         saveSelectedLines(emptyList())
         _uiState.update {
             it.copy(
@@ -258,6 +265,8 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
             val remainingInternos = allBuses.map { it.interno }.toSet()
             val updatedSelectedBus = state.selectedBusInterno?.takeIf { remainingInternos.contains(it) }
 
+            indexedRoutes.remove(line.codLinea)
+            lineArrivalEstimators.remove(line.codLinea)
             busSpeedTracker.pruneTrackersExcept(remainingInternos)
 
             // If selected reference stop belonged only to removed line, clear it
@@ -343,6 +352,9 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val result = repository.getBusRoute(lineId, forceNetwork = forceNetwork)
             result.onSuccess { routeResult ->
+                if (routeResult.nodes.isNotEmpty()) {
+                    indexedRoutes[lineId] = IndexedRoute(routeResult.nodes)
+                }
                 _uiState.update { state ->
                     val lineData = state.activeLines[lineId]
                     val updatedLineData = lineData?.copy(
@@ -612,6 +624,9 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
                 val routeRes = repository.getBusRoute(line.codLinea, forceNetwork = true)
                 if (routeRes.isSuccess && !routeRes.getOrThrow().isFromCache) {
                     val nodes = routeRes.getOrThrow().nodes
+                    if (nodes.isNotEmpty()) {
+                        indexedRoutes[line.codLinea] = IndexedRoute(nodes)
+                    }
                     _uiState.update { state ->
                         val lineData = state.activeLines[line.codLinea]
                         if (lineData != null) {
@@ -787,8 +802,7 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             val allBuses = updatedMap.values.flatMap { it.activeBuses }
-            val allNodes = updatedMap.values.flatMap { it.routeNodes }
-            val liveDetails = computeLiveDetails(allBuses, allNodes)
+            val liveDetails = computeLiveDetails(updatedMap)
 
             val errorMsg: String? = when {
                 successCount == results.size -> null
@@ -811,25 +825,46 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun computeLiveDetails(
-        buses: List<BusPos>,
-        allNodes: List<BusNode> = _uiState.value.routeNodes,
+        activeLinesMap: Map<String, ActiveLineData> = _uiState.value.activeLines,
         now: Long = System.currentTimeMillis()
     ): Map<String, BusLiveDetails> {
-        return computeBusLiveDetails(
-            buses = buses,
-            allNodes = allNodes,
-            speedTracker = busSpeedTracker,
-            userLocation = _uiState.value.userLocation,
-            selectedReferenceStop = _uiState.value.selectedReferenceStop,
-            now = now,
-            arrivalTimeOffsetSeconds = BUS_ARRIVAL_TIME_OFFSET_SECONDS
-        )
+        if (activeLinesMap.isEmpty()) return emptyMap()
+        val combined = mutableMapOf<String, BusLiveDetails>()
+        val allInternos = mutableSetOf<String>()
+
+        for ((lineId, lineData) in activeLinesMap) {
+            if (lineData.activeBuses.isEmpty()) continue
+            lineData.activeBuses.forEach { allInternos.add(it.interno) }
+
+            val route = indexedRoutes[lineId]?.takeIf { it.nodes === lineData.routeNodes }
+                ?: IndexedRoute(lineData.routeNodes).also { indexedRoutes[lineId] = it }
+            val estimator = lineArrivalEstimators.getOrPut(lineId) {
+                ArrivalEstimator(maxArrivalBufferSeconds = BUS_ARRIVAL_TIME_OFFSET_SECONDS)
+            }
+
+            val lineDetails = computeBusLiveDetails(
+                buses = lineData.activeBuses,
+                allNodes = lineData.routeNodes,
+                speedTracker = busSpeedTracker,
+                userLocation = _uiState.value.userLocation,
+                selectedReferenceStop = _uiState.value.selectedReferenceStop,
+                now = now,
+                arrivalTimeOffsetSeconds = BUS_ARRIVAL_TIME_OFFSET_SECONDS,
+                indexedRoute = route,
+                arrivalEstimator = estimator,
+                pruneSpeedTracker = false
+            )
+            combined.putAll(lineDetails)
+        }
+
+        busSpeedTracker.pruneTrackersExcept(allInternos)
+        return combined
     }
 
     private fun recalculateBusLiveDetails() {
         val current = _uiState.value.activeBuses
         if (current.isNotEmpty()) {
-            val details = computeLiveDetails(current)
+            val details = computeLiveDetails(_uiState.value.activeLines)
             _uiState.update { it.copy(busLiveDetails = details) }
         }
     }
