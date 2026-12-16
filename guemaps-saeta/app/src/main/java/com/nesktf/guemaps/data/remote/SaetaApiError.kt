@@ -9,7 +9,7 @@ import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 
 sealed class SaetaApiException(
-    message: String,
+    override val message: String,
     cause: Throwable? = null
 ) : IOException(message, cause) {
 
@@ -88,7 +88,8 @@ object SaetaApiErrorParser {
 
     fun formatUserMessage(throwable: Throwable?): String {
         if (throwable == null) return "Error de conexión"
-        return when (val classified = classifyThrowable(throwable)) {
+        val classified = classifyThrowable(throwable)
+        return when (classified) {
             is SaetaApiException.NoConnection -> "Error de conexión al consultar SAETA"
             is SaetaApiException.Timeout -> "Tiempo de espera agotado al actualizar"
             is SaetaApiException.HttpError -> "Error del servidor (${classified.code})"
