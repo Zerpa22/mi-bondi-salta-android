@@ -56,6 +56,7 @@ import androidx.compose.material.icons.filled.NearMe
 import androidx.compose.material.icons.filled.Place
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.QrCodeScanner
+import androidx.compose.material.icons.filled.Radar
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Schedule
@@ -142,6 +143,7 @@ fun MapScreen(
     }
 
     val context = LocalContext.current
+    var pendingNearbyScan by remember { mutableStateOf(false) }
 
     LaunchedEffect(state.feedbackMessage) {
         state.feedbackMessage?.let { msg ->
@@ -155,9 +157,17 @@ fun MapScreen(
         val fineGranted = permissions[Manifest.permission.ACCESS_FINE_LOCATION] == true
         val coarseGranted = permissions[Manifest.permission.ACCESS_COARSE_LOCATION] == true
         if (fineGranted || coarseGranted) {
+            val runNearby = pendingNearbyScan
+            pendingNearbyScan = false
             viewModel.requestUserLocation { loc ->
-                mapActions.animateToLocation(loc.latitude, loc.longitude, 17.0)
+                if (runNearby) {
+                    viewModel.requestNearbyLines(loc)
+                } else {
+                    mapActions.animateToLocation(loc.latitude, loc.longitude, 17.0)
+                }
             }
+        } else {
+            pendingNearbyScan = false
         }
     }
 
@@ -211,6 +221,7 @@ fun MapScreen(
         // Map View
         OsmMapView(
             routeNodes = state.routeNodes,
+            availableStops = state.availableStops,
             activeBuses = state.activeBuses,
             activeLines = state.activeLines.values.toList(),
             showStops = state.showStops,
@@ -222,6 +233,9 @@ fun MapScreen(
             shouldFitRouteBounds = state.shouldFitRouteBounds,
             onRouteBoundsFitted = { viewModel.onRouteBoundsFitted() },
             onCameraMoved = { lat, lon, zoom -> viewModel.updateMapCamera(lat, lon, zoom) },
+            onViewportBoundsChanged = { minLat, maxLat, minLon, maxLon, zoom ->
+                viewModel.onViewportChanged(minLat, maxLat, minLon, maxLon, zoom)
+            },
             onBusSelected = { viewModel.selectBusForFloatingCard(it) },
             onStopSelected = { viewModel.selectReferenceStop(it) },
             onShowStopToast = { viewModel.showStopToast(it) },
@@ -408,21 +422,204 @@ fun MapScreen(
                 }
             }
 
-            // Floating Bus Info Card (Speed and User-Relative Stop Distance)
+            Spacer(modifier = Modifier.height(8.dp))
+
+            // On-demand nearby lines trigger (400m radius)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.Start,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Surface(
+                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
+                    shape = RoundedCornerShape(10.dp),
+                    shadowElevation = 3.dp,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.25f)),
+                    modifier = Modifier.clickable {
+                        val fineGranted = ContextCompat.checkSelfPermission(
+                            context, Manifest.permission.ACCESS_FINE_LOCATION
+                        ) == PackageManager.PERMISSION_GRANTED
+                        val coarseGranted = ContextCompat.checkSelfPermission(
+                            context, Manifest.permission.ACCESS_COARSE_LOCATION
+                        ) == PackageManager.PERMISSION_GRANTED
+
+                        when {
+                            state.userLocation != null -> {
+                                viewModel.requestNearbyLines(state.userLocation)
+                            }
+                            fineGranted || coarseGranted -> {
+                                if (!viewModel.isLocationProviderEnabled()) {
+                                    Toast.makeText(
+                                        context,
+                                        context.getString(R.string.map_location_disabled),
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                } else {
+                                    viewModel.requestUserLocation { loc ->
+                                        viewModel.requestNearbyLines(loc)
+                                    }
+                                }
+                            }
+                            else -> {
+                                pendingNearbyScan = true
+                                locationPermissionLauncher.launch(
+                                    arrayOf(
+                                        Manifest.permission.ACCESS_FINE_LOCATION,
+                                        Manifest.permission.ACCESS_COARSE_LOCATION
+                                    )
+                                )
+                            }
+                        }
+                    }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Radar,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.secondary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = stringResource(R.string.nearby_button_label),
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.secondary
+                        )
+                    }
+                }
+            }
+
+            // Compact selected-stop card when browsing stops without active lines selected
+            val unselectedModeStop = state.selectedReferenceStop
+            if (state.selectedLines.isEmpty() && unselectedModeStop != null) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Surface(
+                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
+                    shape = RoundedCornerShape(12.dp),
+                    shadowElevation = 5.dp,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
+                    modifier = Modifier
+                        .align(Alignment.Start)
+                        .fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(10.dp)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(24.dp)
+                                    .clip(RoundedCornerShape(5.dp))
+                                    .background(Color(0xFFF7BA31)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "P",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color.White
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = unselectedModeStop.name.takeIf { it.isNotBlank() } ?: "Parada de colectivo",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    modifier = Modifier.basicMarquee()
+                                )
+                                val subtitle = listOfNotNull(
+                                    unselectedModeStop.directionLabel?.takeIf { it.isNotBlank() },
+                                    unselectedModeStop.code?.takeIf { it.isNotBlank() }?.let { "Cód. $it" }
+                                ).joinToString(" · ")
+                                if (subtitle.isNotBlank()) {
+                                    Text(
+                                        text = subtitle,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                            IconButton(
+                                onClick = { viewModel.selectReferenceStop(null) },
+                                modifier = Modifier.size(24.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Close,
+                                    contentDescription = stringResource(R.string.action_close),
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+                        if (unselectedModeStop.lineCodes.isNotEmpty()) {
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Text(
+                                text = stringResource(R.string.stop_card_lines_prompt),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            LazyRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                val pairs = unselectedModeStop.lineCodes.mapIndexed { idx, code ->
+                                    code to (unselectedModeStop.lineNames.getOrNull(idx) ?: code)
+                                }.distinctBy { it.first }
+                                items(pairs, key = { it.first }) { (code, name) ->
+                                    Surface(
+                                        color = MaterialTheme.colorScheme.secondaryContainer,
+                                        shape = RoundedCornerShape(8.dp),
+                                        modifier = Modifier.clickable { viewModel.toggleLineByCode(code) }
+                                    ) {
+                                        Text(
+                                            text = name,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.Bold,
+                                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Brief Floating Bus Info Card (Line, Bus #, Distance, ETA, Direction)
             if (state.selectedLines.isNotEmpty() && state.activeBuses.isNotEmpty()) {
                 val focusedInterno = state.selectedBusInterno
                 val liveDetail = focusedInterno?.let { state.busLiveDetails[it] }
 
                 if (liveDetail != null) {
+                    val lineColor = liveDetail.lineColorHex?.let { hex ->
+                        try {
+                            Color(android.graphics.Color.parseColor(hex))
+                        } catch (_: Exception) {
+                            MaterialTheme.colorScheme.secondary
+                        }
+                    } ?: MaterialTheme.colorScheme.secondary
+
                     Spacer(modifier = Modifier.height(10.dp))
                     Surface(
-                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
+                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
                         shape = RoundedCornerShape(12.dp),
                         shadowElevation = 5.dp,
                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
                         modifier = Modifier
                             .align(Alignment.Start)
-                            .widthIn(min = 210.dp, max = 285.dp)
+                            .widthIn(min = 220.dp, max = 300.dp)
                     ) {
                         Column(modifier = Modifier.padding(10.dp)) {
                             Row(
@@ -430,7 +627,25 @@ fun MapScreen(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 modifier = Modifier.fillMaxWidth()
                             ) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    if (!liveDetail.lineName.isNullOrBlank()) {
+                                        Surface(
+                                            color = lineColor,
+                                            shape = RoundedCornerShape(6.dp)
+                                        ) {
+                                            Text(
+                                                text = liveDetail.lineName,
+                                                style = MaterialTheme.typography.labelMedium,
+                                                fontWeight = FontWeight.Bold,
+                                                color = Color.White,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                    }
                                     Box(
                                         modifier = Modifier
                                             .clip(RoundedCornerShape(6.dp))
@@ -448,6 +663,16 @@ fun MapScreen(
                                         Spacer(modifier = Modifier.width(4.dp))
                                         Text(text = "♿", style = MaterialTheme.typography.bodySmall)
                                     }
+                                    val speedLabel = liveDetail.formatSpeed()
+                                    if (speedLabel != "Calculando...") {
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = "· $speedLabel",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1
+                                        )
+                                    }
                                 }
 
                                 IconButton(
@@ -463,27 +688,31 @@ fun MapScreen(
                                 }
                             }
 
-                            Spacer(modifier = Modifier.height(4.dp))
-
-                            // Speed
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Icon(
-                                    imageVector = Icons.Default.Speed,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.secondary,
-                                    modifier = Modifier.size(14.dp)
-                                )
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text(
-                                    text = liveDetail.formatSpeed(),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.SemiBold
-                                )
+                            // Direction of travel (Sentido)
+                            if (!liveDetail.directionLabel.isNullOrBlank()) {
+                                Spacer(modifier = Modifier.height(5.dp))
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Filled.NavigateNext,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.secondary,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(3.dp))
+                                    Text(
+                                        text = liveDetail.directionLabel,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.secondary,
+                                        maxLines = 1,
+                                        modifier = Modifier.basicMarquee()
+                                    )
+                                }
                             }
 
-                            Spacer(modifier = Modifier.height(2.dp))
+                            Spacer(modifier = Modifier.height(3.dp))
 
-                            // Distance relative to nearest stop to user
+                            // Distance relative to selected stop (or nearest stop to user)
                             Row(verticalAlignment = Alignment.Top) {
                                 Icon(
                                     imageVector = Icons.Default.NearMe,
@@ -503,9 +732,15 @@ fun MapScreen(
                                                 fontWeight = FontWeight.Bold,
                                                 color = MaterialTheme.colorScheme.primary
                                             )
-                                            if (!liveDetail.userNearestStopName.isNullOrBlank()) {
+                                            val stopLabel = state.selectedReferenceStop?.let { selStop ->
+                                                listOfNotNull(
+                                                    liveDetail.userNearestStopName ?: selStop.name,
+                                                    selStop.directionLabel?.takeIf { it.isNotBlank() }
+                                                ).joinToString(" · ")
+                                            } ?: liveDetail.userNearestStopName
+                                            if (!stopLabel.isNullOrBlank()) {
                                                 Text(
-                                                    text = liveDetail.userNearestStopName,
+                                                    text = stopLabel,
                                                     style = MaterialTheme.typography.bodySmall,
                                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                     maxLines = 1,
@@ -529,9 +764,9 @@ fun MapScreen(
                                 }
                             }
 
-                            Spacer(modifier = Modifier.height(2.dp))
+                            Spacer(modifier = Modifier.height(3.dp))
 
-                            // Remaining waiting time
+                            // Estimated arrival time
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Icon(
                                     imageVector = Icons.Default.Schedule,
@@ -879,6 +1114,24 @@ fun MapScreen(
                 sheetState = sheetState,
                 noOverscrollConnection = noOverscrollConnection,
                 mapActions = mapActions
+            )
+        }
+
+        // Bottom Sheet Nearby Lines (400m radius)
+        if (state.isNearbySheetOpen) {
+            NearbyLinesSheet(
+                state = state,
+                onDismiss = { viewModel.closeNearbySheet() },
+                onRefresh = { viewModel.requestNearbyLines(state.userLocation) },
+                onToggleLine = { lineCode -> viewModel.toggleLineByCode(lineCode) },
+                onFocusStop = { match ->
+                    viewModel.focusStopFromNearby(match)
+                    mapActions.animateToLocation(
+                        match.nearestStop.latitude,
+                        match.nearestStop.longitude,
+                        17.5
+                    )
+                }
             )
         }
     }

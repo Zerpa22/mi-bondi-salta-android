@@ -70,6 +70,16 @@
     <string name="map_time_sec_singular">segundo</string>
     <string name="map_time_sec_plural">segundos</string>
 
+    <!-- Nearby Lines & Stop Card (Stage 8) -->
+    <string name="nearby_button_label">Cercanas (400 m)</string>
+    <string name="nearby_sheet_title">Líneas cercanas</string>
+    <string name="nearby_sheet_subtitle">Paradas a menos de %1$d m de tu ubicación</string>
+    <string name="nearby_loading">Buscando paradas cercanas…</string>
+    <string name="nearby_no_cached_stops">Todavía no hay paradas guardadas localmente. Esperá unos segundos a que termine la sincronización.</string>
+    <string name="nearby_empty">No se encontraron líneas con paradas a menos de %1$d m.</string>
+    <string name="nearby_action_focus_stop">Ver parada en el mapa</string>
+    <string name="stop_card_lines_prompt">Líneas que pasan por esta parada (tocá para ver):</string>
+
     <!-- Line Picker Bottom Sheet -->
     <string name="line_picker_title">Seleccionar Líneas</string>
     <string name="line_picker_selected_count">%1$d/5 seleccionadas</string>

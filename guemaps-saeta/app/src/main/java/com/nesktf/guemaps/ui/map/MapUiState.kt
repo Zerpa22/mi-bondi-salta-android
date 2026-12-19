@@ -8,8 +8,10 @@ import com.nesktf.guemaps.data.model.BusLiveDetails
 import com.nesktf.guemaps.data.model.BusNode
 import com.nesktf.guemaps.data.model.BusPos
 import com.nesktf.guemaps.data.model.BusStopRecord
+import com.nesktf.guemaps.data.model.DEFAULT_NEARBY_RADIUS_METERS
 import com.nesktf.guemaps.data.model.FlatBusLine
 import com.nesktf.guemaps.data.model.MapBusStop
+import com.nesktf.guemaps.data.model.NearbyLineMatch
 
 // Solo se usan los primeros MAX_SELECTED_LINES colores. El primero es el rojo del recorrido de la app
 // oficial SAETA; el resto se eligieron bien distintos entre sí y del ámbar de las paradas y el naranja
@@ -48,6 +50,7 @@ data class MapUiState(
     val selectedLine: FlatBusLine? = null,
     val isLoadingRoute: Boolean = false,
     val routeNodes: List<BusNode> = emptyList(),
+    val availableStops: List<MapBusStop> = emptyList(),
     val isRouteOffline: Boolean = false,
     val isGroupsOffline: Boolean = false,
     val activeBuses: List<BusPos> = emptyList(),
@@ -66,6 +69,12 @@ data class MapUiState(
     val searchQuery: String = "",
     val isLinePickerOpen: Boolean = false,
     val showStops: Boolean = true,
+    val isNearbySheetOpen: Boolean = false,
+    val isLoadingNearbyLines: Boolean = false,
+    val nearbyLines: List<NearbyLineMatch> = emptyList(),
+    val nearbyRadiusMeters: Double = DEFAULT_NEARBY_RADIUS_METERS,
+    val hasCachedStopsForNearby: Boolean = true,
+    val nearbyErrorMessage: String? = null,
     val cameraState: MapCameraState = MapCameraState(),
     val shouldFitRouteBounds: Boolean = true,
 )

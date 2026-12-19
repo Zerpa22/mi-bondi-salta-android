@@ -54,6 +54,7 @@ class ApiRobustnessAndNetworkTest {
         private var cachedGroupsUpdatedAt: Long? = null
         private val cachedRoutes = mutableMapOf<String, BusRouteResponse>()
         private val cachedRouteTimestamps = mutableMapOf<String, Long>()
+        private val cachedStops = mutableListOf<BusStopRecord>()
         private var cachedTarifas: List<TarifaItem>? = null
         var nowProvider: () -> Long = { System.currentTimeMillis() }
 
@@ -69,6 +70,18 @@ class ApiRobustnessAndNetworkTest {
         override fun saveBusRoute(lineId: String, routeResponse: BusRouteResponse) {
             cachedRoutes[lineId] = routeResponse
             cachedRouteTimestamps[lineId] = nowProvider()
+            cachedStops.removeAll { it.lineId == lineId }
+            routeResponse.nodos?.filter { it.parada }?.forEach { node ->
+                cachedStops.add(
+                    BusStopRecord(
+                        lineId = lineId,
+                        stopCode = node.codigoParada ?: "",
+                        stopName = node.cleanDescripcionParada,
+                        latitude = node.latitud,
+                        longitude = node.longitud
+                    )
+                )
+            }
         }
 
         override fun getCachedBusRoute(lineId: String): BusRouteResponse? = cachedRoutes[lineId]
@@ -76,6 +89,19 @@ class ApiRobustnessAndNetworkTest {
         override fun getCachedBusRouteUpdatedAt(lineId: String): Long? = cachedRouteTimestamps[lineId]
 
         override fun searchBusStops(query: String, limit: Int): List<BusStopRecord> = emptyList()
+
+        override fun getBusStopsInBounds(
+            minLat: Double,
+            maxLat: Double,
+            minLon: Double,
+            maxLon: Double,
+            limit: Int
+        ): List<BusStopRecord> {
+            return cachedStops.filter {
+                it.latitude in minOf(minLat, maxLat)..maxOf(minLat, maxLat) &&
+                    it.longitude in minOf(minLon, maxLon)..maxOf(minLon, maxLon)
+            }.take(limit)
+        }
 
         override fun getAllCachedRouteLineIds(): Set<String> = cachedRoutes.keys.toSet()
 

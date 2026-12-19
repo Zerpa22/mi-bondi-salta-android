@@ -5,8 +5,13 @@ import com.nesktf.guemaps.data.model.BusGroupNode
 import com.nesktf.guemaps.data.model.BusNode
 import com.nesktf.guemaps.data.model.BusPos
 import com.nesktf.guemaps.data.model.BusStopRecord
+import com.nesktf.guemaps.data.model.DEFAULT_NEARBY_RADIUS_METERS
 import com.nesktf.guemaps.data.model.FlatBusLine
+import com.nesktf.guemaps.data.model.NEARBY_STOPS_QUERY_LIMIT
+import com.nesktf.guemaps.data.model.NearbyLineMatch
 import com.nesktf.guemaps.data.model.TarifaItem
+import com.nesktf.guemaps.data.model.boundingBoxForRadius
+import com.nesktf.guemaps.data.model.findNearbyLines
 import com.nesktf.guemaps.data.remote.SaetaApiClient
 import com.nesktf.guemaps.data.remote.SaetaApiErrorParser
 import com.nesktf.guemaps.data.remote.SaetaApiException
@@ -162,6 +167,39 @@ class BusRepository(
 
     fun searchBusStops(query: String, limit: Int = 60): List<BusStopRecord> {
         return database.searchBusStops(query, limit)
+    }
+
+    fun getBusStopsInBounds(
+        minLat: Double,
+        maxLat: Double,
+        minLon: Double,
+        maxLon: Double,
+        limit: Int = 350
+    ): List<BusStopRecord> {
+        return database.getBusStopsInBounds(minLat, maxLat, minLon, maxLon, limit)
+    }
+
+    fun findNearbyLines(
+        userLat: Double,
+        userLon: Double,
+        lineCatalog: Map<String, FlatBusLine>,
+        radiusMeters: Double = DEFAULT_NEARBY_RADIUS_METERS
+    ): List<NearbyLineMatch> {
+        val bounds = boundingBoxForRadius(userLat, userLon, radiusMeters)
+        val candidates = database.getBusStopsInBounds(
+            minLat = bounds.minLat,
+            maxLat = bounds.maxLat,
+            minLon = bounds.minLon,
+            maxLon = bounds.maxLon,
+            limit = NEARBY_STOPS_QUERY_LIMIT
+        )
+        return com.nesktf.guemaps.data.model.findNearbyLines(
+            userLat = userLat,
+            userLon = userLon,
+            candidateStops = candidates,
+            lineCatalog = lineCatalog,
+            radiusMeters = radiusMeters
+        )
     }
 
     fun getCachedFlatLines(): List<FlatBusLine> {

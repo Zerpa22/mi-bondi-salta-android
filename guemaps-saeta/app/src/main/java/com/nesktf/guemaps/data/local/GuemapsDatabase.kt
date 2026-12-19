@@ -20,7 +20,7 @@ class GuemapsDatabase(
 
     companion object {
         const val DATABASE_NAME = "guemaps.db"
-        const val DATABASE_VERSION = 6
+        const val DATABASE_VERSION = 7
 
         private const val TABLE_BUS_GROUPS = "bus_groups_cache"
         private const val COL_BG_ID = "id"
@@ -98,6 +98,7 @@ class GuemapsDatabase(
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_bus_stops_line ON $TABLE_BUS_STOPS ($COL_BS_LINE_ID)")
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_bus_stops_name ON $TABLE_BUS_STOPS ($COL_BS_STOP_NAME)")
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_bus_stops_code ON $TABLE_BUS_STOPS ($COL_BS_STOP_CODE)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_bus_stops_lat_lon ON $TABLE_BUS_STOPS ($COL_BS_LAT, $COL_BS_LON)")
 
         db.execSQL(
             """
@@ -333,6 +334,54 @@ class GuemapsDatabase(
             LIMIT ?
             """.trimIndent(),
             arrayOf(pattern, pattern, limit.toString())
+        )
+        val list = mutableListOf<BusStopRecord>()
+        cursor.use {
+            while (it.moveToNext()) {
+                list.add(
+                    BusStopRecord(
+                        lineId = it.getString(0),
+                        stopCode = it.getString(1),
+                        stopName = it.getString(2),
+                        latitude = it.getDouble(3),
+                        longitude = it.getDouble(4)
+                    )
+                )
+            }
+        }
+        return list
+    }
+
+    override fun getBusStopsInBounds(
+        minLat: Double,
+        maxLat: Double,
+        minLon: Double,
+        maxLon: Double,
+        limit: Int
+    ): List<BusStopRecord> {
+        val safeMinLat = minOf(minLat, maxLat)
+        val safeMaxLat = maxOf(minLat, maxLat)
+        val safeMinLon = minOf(minLon, maxLon)
+        val safeMaxLon = maxOf(minLon, maxLon)
+        val safeLimit = limit.coerceIn(1, 1000)
+
+        val db = readableDatabase
+        // CAST guarantees SQLite compares REAL coordinates numerically even with String selectionArgs.
+        val cursor = db.rawQuery(
+            """
+            SELECT $COL_BS_LINE_ID, $COL_BS_STOP_CODE, $COL_BS_STOP_NAME, $COL_BS_LAT, $COL_BS_LON
+            FROM $TABLE_BUS_STOPS
+            WHERE $COL_BS_LAT BETWEEN CAST(? AS REAL) AND CAST(? AS REAL)
+              AND $COL_BS_LON BETWEEN CAST(? AS REAL) AND CAST(? AS REAL)
+            LIMIT CAST(? AS INTEGER)
+            """.trimIndent(),
+            arrayOf(
+                safeMinLat.toString(),
+                safeMaxLat.toString(),
+                safeMinLon.toString(),
+                safeMaxLon.toString(),
+                safeLimit.toString()
+            )
         )
         val list = mutableListOf<BusStopRecord>()
         cursor.use {

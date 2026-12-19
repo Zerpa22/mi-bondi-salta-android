@@ -7,6 +7,8 @@ import com.nesktf.guemaps.estimation.ApproachStatus
 import com.nesktf.guemaps.estimation.ArrivalEstimator
 import com.nesktf.guemaps.estimation.EstimationConfidence
 import com.nesktf.guemaps.estimation.IndexedRoute
+import com.nesktf.guemaps.estimation.RouteLeg
+import com.nesktf.guemaps.estimation.angularDifferenceDeg
 import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -142,9 +144,32 @@ data class MapBusStop(
     val code: String? = null,
     val lineCodes: List<String> = emptyList(),
     val lineNames: List<String> = emptyList(),
-    val colorHex: String = "#35399D"
+    val colorHex: String = "#35399D",
+    val directionLabel: String? = null,
+    val bearingDeg: Float? = null,
+    val routeLeg: RouteLeg? = null
 ) {
     val isGrouped: Boolean get() = lineCodes.size > 1
+}
+
+private data class StopCandidate(
+    val node: BusNode,
+    val lineCode: String,
+    val lineName: String,
+    val colorHex: String,
+    val bearingDeg: Float?,
+    val routeLeg: RouteLeg?,
+    val directionLabel: String?
+)
+
+private fun bearingAtNodeIndex(route: IndexedRoute, nodeIndex: Int): Float? {
+    val segCount = route.segmentBearingsDeg.size
+    if (segCount == 0) return null
+    val segIdx = when {
+        nodeIndex < segCount -> nodeIndex
+        else -> segCount - 1
+    }
+    return route.segmentBearingsDeg[segIdx]
 }
 
 fun clusterBusStops(
@@ -153,40 +178,106 @@ fun clusterBusStops(
 ): List<MapBusStop> {
     if (activeLines.isEmpty() && fallbackNodes.isEmpty()) return emptyList()
 
-    data class Candidate(
-        val node: BusNode,
-        val lineCode: String,
-        val lineName: String,
-        val colorHex: String
-    )
-    val candidates = mutableListOf<Candidate>()
+    val candidates = mutableListOf<StopCandidate>()
 
     if (activeLines.isNotEmpty()) {
         for (lineData in activeLines) {
-            for (node in lineData.routeNodes) {
-                if (node.parada) {
+            val route = if (lineData.routeNodes.size >= 2) IndexedRoute(lineData.routeNodes) else null
+            if (route != null) {
+                for (indexedStop in route.stops) {
+                    val bearing = bearingAtNodeIndex(route, indexedStop.nodeIndex)
+                    val leg = if (route.isLoopRoute) {
+                        route.legForDistance(indexedStop.distanceAlongRouteMeters)
+                    } else {
+                        null
+                    }
+                    val codeHint = inferDirectionHintFromStopCode(indexedStop.code)
+                    val effectiveLeg = leg ?: when (codeHint) {
+                        "Ida" -> RouteLeg.OUTBOUND
+                        "Vuelta" -> RouteLeg.INBOUND
+                        else -> null
+                    }
                     candidates.add(
-                        Candidate(
-                            node = node,
+                        StopCandidate(
+                            node = indexedStop.node,
                             lineCode = lineData.line.codLinea,
                             lineName = lineData.line.nombreCorto,
-                            colorHex = lineData.colorHex
+                            colorHex = lineData.colorHex,
+                            bearingDeg = bearing,
+                            routeLeg = effectiveLeg,
+                            directionLabel = formatStopDirectionLabel(effectiveLeg, bearing) ?: codeHint
                         )
                     )
+                }
+            } else {
+                for (node in lineData.routeNodes) {
+                    if (node.parada) {
+                        val codeHint = inferDirectionHintFromStopCode(node.codigoParada)
+                        val leg = when (codeHint) {
+                            "Ida" -> RouteLeg.OUTBOUND
+                            "Vuelta" -> RouteLeg.INBOUND
+                            else -> null
+                        }
+                        candidates.add(
+                            StopCandidate(
+                                node = node,
+                                lineCode = lineData.line.codLinea,
+                                lineName = lineData.line.nombreCorto,
+                                colorHex = lineData.colorHex,
+                                bearingDeg = null,
+                                routeLeg = leg,
+                                directionLabel = codeHint
+                            )
+                        )
+                    }
                 }
             }
         }
     } else {
-        for (node in fallbackNodes) {
-            if (node.parada) {
+        val route = if (fallbackNodes.size >= 2) IndexedRoute(fallbackNodes) else null
+        if (route != null) {
+            for (indexedStop in route.stops) {
+                val bearing = bearingAtNodeIndex(route, indexedStop.nodeIndex)
+                val leg = if (route.isLoopRoute) route.legForDistance(indexedStop.distanceAlongRouteMeters) else null
+                val codeHint = inferDirectionHintFromStopCode(indexedStop.code)
+                val effectiveLeg = leg ?: when (codeHint) {
+                    "Ida" -> RouteLeg.OUTBOUND
+                    "Vuelta" -> RouteLeg.INBOUND
+                    else -> null
+                }
                 candidates.add(
-                    Candidate(
-                        node = node,
+                    StopCandidate(
+                        node = indexedStop.node,
                         lineCode = "",
                         lineName = "",
-                        colorHex = "#35399D"
+                        colorHex = "#35399D",
+                        bearingDeg = bearing,
+                        routeLeg = effectiveLeg,
+                        directionLabel = formatStopDirectionLabel(effectiveLeg, bearing) ?: codeHint
                     )
                 )
+            }
+        } else {
+            for (node in fallbackNodes) {
+                if (node.parada) {
+                    val codeHint = inferDirectionHintFromStopCode(node.codigoParada)
+                    val leg = when (codeHint) {
+                        "Ida" -> RouteLeg.OUTBOUND
+                        "Vuelta" -> RouteLeg.INBOUND
+                        else -> null
+                    }
+                    candidates.add(
+                        StopCandidate(
+                            node = node,
+                            lineCode = "",
+                            lineName = "",
+                            colorHex = "#35399D",
+                            bearingDeg = null,
+                            routeLeg = leg,
+                            directionLabel = codeHint
+                        )
+                    )
+                }
             }
         }
     }
@@ -208,6 +299,24 @@ fun clusterBusStops(
                 matchedIndex = i
                 break
             }
+
+            // Keep opposite-side stops separated when same line uses distinct codes
+            val sameLineDifferentCode = c.lineCode.isNotEmpty() &&
+                existing.lineCodes.contains(c.lineCode) &&
+                code != null &&
+                existing.code != null &&
+                !code.equals(existing.code, ignoreCase = true)
+            if (sameLineDifferentCode) continue
+
+            // Keep opposite-direction stops separated (e.g. Ida vs Vuelta on opposite sidewalks)
+            val oppositeLegs = (existing.routeLeg == RouteLeg.OUTBOUND && c.routeLeg == RouteLeg.INBOUND) ||
+                (existing.routeLeg == RouteLeg.INBOUND && c.routeLeg == RouteLeg.OUTBOUND)
+            if (oppositeLegs) continue
+
+            val oppositeBearing = existing.bearingDeg != null && c.bearingDeg != null &&
+                angularDifferenceDeg(existing.bearingDeg, c.bearingDeg) >= 95.0
+            if (oppositeBearing) continue
+
             val dLatM = (lat - existing.latitude) * 111000.0
             val dLonM = (lon - existing.longitude) * 100700.0
             if (dLatM * dLatM + dLonM * dLonM <= maxDistMetersSq) {
@@ -229,18 +338,24 @@ fun clusterBusStops(
             val newColorHex = if (newLineCodes.size > 1) "#64748B" else existing.colorHex
             val betterName = if (existing.name.isBlank() && name.isNotBlank()) name else existing.name
             val betterCode = existing.code ?: code
+            val betterDirection = existing.directionLabel ?: c.directionLabel
+            val betterBearing = existing.bearingDeg ?: c.bearingDeg
+            val betterLeg = existing.routeLeg ?: c.routeLeg
 
             result[matchedIndex] = existing.copy(
                 lineCodes = newLineCodes,
                 lineNames = newLineNames,
                 colorHex = newColorHex,
                 name = betterName,
-                code = betterCode
+                code = betterCode,
+                directionLabel = betterDirection,
+                bearingDeg = betterBearing,
+                routeLeg = betterLeg
             )
         } else {
             val lineCodes = if (c.lineCode.isNotEmpty()) listOf(c.lineCode) else emptyList()
             val lineNames = if (c.lineName.isNotEmpty()) listOf(c.lineName) else emptyList()
-            val stopId = code ?: "stop_${lat}_${lon}"
+            val stopId = code ?: "stop_${c.lineCode}_${lat}_${lon}"
             result.add(
                 MapBusStop(
                     id = stopId,
@@ -250,7 +365,10 @@ fun clusterBusStops(
                     code = code,
                     lineCodes = lineCodes,
                     lineNames = lineNames,
-                    colorHex = c.colorHex
+                    colorHex = c.colorHex,
+                    directionLabel = c.directionLabel,
+                    bearingDeg = c.bearingDeg,
+                    routeLeg = c.routeLeg
                 )
             )
         }
@@ -390,7 +508,10 @@ data class BusLiveDetails(
     val routeDistanceToStopMeters: Double? = null,
     val approachStatus: ApproachStatus = ApproachStatus.UNKNOWN,
     val estimationConfidence: EstimationConfidence = EstimationConfidence.NONE,
-    val directionLabel: String? = null
+    val directionLabel: String? = null,
+    val lineCode: String? = null,
+    val lineName: String? = null,
+    val lineColorHex: String? = null
 ) {
     fun formatSpeed(): String {
         val spd = speedKmh ?: averageSpeedKmh

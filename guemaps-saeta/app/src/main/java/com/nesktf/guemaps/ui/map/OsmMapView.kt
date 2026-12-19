@@ -13,7 +13,9 @@ import android.graphics.drawable.BitmapDrawable
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
@@ -55,6 +57,7 @@ class MapActions {
 @Composable
 fun OsmMapView(
     routeNodes: List<BusNode> = emptyList(),
+    availableStops: List<MapBusStop> = emptyList(),
     activeBuses: List<BusPos> = emptyList(),
     activeLines: List<ActiveLineData> = emptyList(),
     showStops: Boolean,
@@ -66,12 +69,14 @@ fun OsmMapView(
     shouldFitRouteBounds: Boolean = false,
     onRouteBoundsFitted: () -> Unit = {},
     onCameraMoved: (Double, Double, Double) -> Unit = { _, _, _ -> },
+    onViewportBoundsChanged: (Double, Double, Double, Double, Double) -> Unit = { _, _, _, _, _ -> },
     onBusSelected: (String) -> Unit = {},
     onStopSelected: (MapBusStop) -> Unit = {},
     onShowStopToast: (String) -> Unit = {},
     mapActions: MapActions = remember { MapActions() },
     modifier: Modifier = Modifier
 ) {
+    val currentOnViewportBoundsChanged by rememberUpdatedState(onViewportBoundsChanged)
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
 
@@ -132,6 +137,16 @@ fun OsmMapView(
                     if (center != null) {
                         onCameraMoved(center.latitude, center.longitude, zoomLevelDouble)
                     }
+                    val box = boundingBox
+                    if (box != null && box.latNorth > box.latSouth && box.lonEast > box.lonWest) {
+                        currentOnViewportBoundsChanged(
+                            box.latSouth,
+                            box.latNorth,
+                            box.lonWest,
+                            box.lonEast,
+                            zoomLevelDouble
+                        )
+                    }
                     return false
                 }
 
@@ -140,9 +155,32 @@ fun OsmMapView(
                     if (center != null) {
                         onCameraMoved(center.latitude, center.longitude, zoomLevelDouble)
                     }
+                    val box = boundingBox
+                    if (box != null && box.latNorth > box.latSouth && box.lonEast > box.lonWest) {
+                        currentOnViewportBoundsChanged(
+                            box.latSouth,
+                            box.latNorth,
+                            box.lonWest,
+                            box.lonEast,
+                            zoomLevelDouble
+                        )
+                    }
                     return false
                 }
             })
+
+            post {
+                val box = boundingBox
+                if (box != null && box.latNorth > box.latSouth && box.lonEast > box.lonWest) {
+                    currentOnViewportBoundsChanged(
+                        box.latSouth,
+                        box.latNorth,
+                        box.lonWest,
+                        box.lonEast,
+                        zoomLevelDouble
+                    )
+                }
+            }
 
             // Smoothly snap to integer zoom after pinch gesture ends to ensure 1:1 pixel crisp tiles
             var isPinching = false
@@ -265,9 +303,13 @@ fun OsmMapView(
     }
 
     // 2. High-performance stops layer: single custom overlay with viewport culling
-    LaunchedEffect(activeLines, routeNodes, showStops, selectedReferenceStop) {
-        val clusteredStops = clusterBusStops(activeLines, routeNodes)
-        fastStopsOverlay.updateData(clusteredStops, showStops, selectedReferenceStop)
+    LaunchedEffect(activeLines, routeNodes, availableStops, showStops, selectedReferenceStop) {
+        val stopsToShow = if (activeLines.isNotEmpty() || routeNodes.isNotEmpty()) {
+            clusterBusStops(activeLines, routeNodes)
+        } else {
+            availableStops
+        }
+        fastStopsOverlay.updateData(stopsToShow, showStops, selectedReferenceStop)
         mapView.invalidate()
     }
 
@@ -446,11 +488,14 @@ class FastStopsOverlay(
 
             projection.toPixels(GeoPoint(lat, lon), screenPoint)
 
-            val isSelected = selectedReferenceStop != null && (
-                selectedReferenceStop?.id == stop.id ||
-                (Math.abs(selectedReferenceStop!!.latitude - stop.latitude) < 0.0001 &&
-                 Math.abs(selectedReferenceStop!!.longitude - stop.longitude) < 0.0001)
-            )
+            val sel = selectedReferenceStop
+            val isSelected = sel != null && when {
+                sel.id == stop.id -> true
+                sel.code != null && stop.code != null -> sel.code.equals(stop.code, ignoreCase = true)
+                sel.code != null || stop.code != null -> false
+                else -> Math.abs(sel.latitude - stop.latitude) < 0.00003 &&
+                    Math.abs(sel.longitude - stop.longitude) < 0.00003
+            }
 
             if (isSelected) {
                 // La parada seleccionada se dibuja al final, para que ninguna otra la tape
@@ -497,11 +542,12 @@ class FastStopsOverlay(
 
         if (closestStop != null) {
             val stopName = closestStop.name.takeIf { it.isNotBlank() } ?: "Parada de colectivo"
+            val dirText = closestStop.directionLabel?.takeIf { it.isNotBlank() }
             val linesText = if (closestStop.lineNames.isNotEmpty()) {
                 if (closestStop.lineNames.size == 1) "Línea ${closestStop.lineNames.first()}"
                 else "Líneas: ${closestStop.lineNames.joinToString(", ")}"
-            } else ""
-            val msg = if (linesText.isNotBlank()) "$stopName\n$linesText" else stopName
+            } else null
+            val msg = listOfNotNull(stopName, dirText, linesText).joinToString("\n")
 
             onStopSelected?.invoke(closestStop)
             onShowStopToast?.invoke(msg)

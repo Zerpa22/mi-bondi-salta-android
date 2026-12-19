@@ -19,16 +19,24 @@ import com.nesktf.guemaps.data.model.BusLiveDetails
 import com.nesktf.guemaps.data.model.BusNode
 import com.nesktf.guemaps.data.model.BusPos
 import com.nesktf.guemaps.data.model.BusStopRecord
+import com.nesktf.guemaps.data.model.DEFAULT_NEARBY_RADIUS_METERS
 import com.nesktf.guemaps.data.model.FlatBusLine
+import com.nesktf.guemaps.data.model.GeoBounds
 import com.nesktf.guemaps.data.model.MapBusStop
+import com.nesktf.guemaps.data.model.NearbyLineMatch
+import com.nesktf.guemaps.data.model.boundingBoxForRadius
 import com.nesktf.guemaps.data.model.clusterBusStops
+import com.nesktf.guemaps.data.model.clusterCachedStops
+import com.nesktf.guemaps.data.model.inferDirectionHintFromStopCode
 import com.nesktf.guemaps.data.remote.PollingBackoffPolicy
 import com.nesktf.guemaps.data.remote.SaetaApiClient
 import com.nesktf.guemaps.data.remote.SaetaApiErrorParser
 import com.nesktf.guemaps.data.repository.BusRepository
+import com.nesktf.guemaps.estimation.RouteLeg
 import com.nesktf.guemaps.util.LocationTracker
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -40,6 +48,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import com.nesktf.guemaps.data.local.MapPreferences
 import com.nesktf.guemaps.data.model.calculateDistanceMeters
 import com.nesktf.guemaps.data.model.computeBusLiveDetails
@@ -73,6 +82,14 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var reconnectionJob: Job? = null
     private var groupsLoadJob: Job? = null
+    private var availableStopsJob: Job? = null
+    private var nearbyLinesJob: Job? = null
+
+    @Volatile
+    private var lastViewportBounds: GeoBounds? = boundingBoxForRadius(-24.7859, -65.4117, 1_500.0)
+
+    @Volatile
+    private var lastViewportZoom: Double = 15.0
 
     @Volatile
     private var isForegroundActive: Boolean = false
@@ -164,6 +181,7 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
                 isLoadingBuses = false
             )
         }
+        refreshAvailableStopsIfNeeded(immediate = true)
     }
 
     private fun assignNextColor(currentActiveLines: Map<String, ActiveLineData>): String {
@@ -304,6 +322,7 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
                 busPollingJob?.cancel()
                 busPollingJob = null
                 pollingBackoffPolicy.reset()
+                refreshAvailableStopsIfNeeded(immediate = true)
             }
         } else {
             if (state.selectedLines.size >= MAX_SELECTED_LINES) {
@@ -326,10 +345,13 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
                     selectedLines = updatedLines,
                     activeLines = updatedActiveMap,
                     selectedLine = updatedLines.firstOrNull(),
+                    availableStops = emptyList(),
                     errorMessage = null,
                     shouldFitRouteBounds = true
                 )
             }
+            availableStopsJob?.cancel()
+            availableStopsJob = null
 
             loadRouteForLine(line.codLinea)
             pollingBackoffPolicy.reset()
@@ -466,10 +488,14 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
         } else {
             hasPendingConnectionRecovery = true
         }
+
+        if (_uiState.value.selectedLines.isEmpty()) {
+            refreshAvailableStopsIfNeeded(immediate = true)
+        }
     }
 
     fun onMapStop() {
-        if (!isForegroundActive && busPollingJob == null && syncJob == null && !locationTracker.isTracking()) {
+        if (!isForegroundActive && busPollingJob == null && syncJob == null && availableStopsJob == null && !locationTracker.isTracking()) {
             return
         }
         isForegroundActive = false
@@ -479,6 +505,8 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
         reconnectionJob = null
         syncJob?.cancel()
         syncJob = null
+        availableStopsJob?.cancel()
+        availableStopsJob = null
         stopLocationUpdates()
         _uiState.update {
             it.copy(
@@ -854,7 +882,13 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
                 arrivalEstimator = estimator,
                 pruneSpeedTracker = false
             )
-            combined.putAll(lineDetails)
+            lineDetails.forEach { (interno, detail) ->
+                combined[interno] = detail.copy(
+                    lineCode = lineData.line.codLinea,
+                    lineName = lineData.line.nombreCorto,
+                    lineColorHex = lineData.colorHex
+                )
+            }
         }
 
         busSpeedTracker.pruneTrackersExcept(allInternos)
@@ -887,7 +921,33 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
     fun selectNearestStopToUser() {
         val userLoc = _uiState.value.userLocation ?: return
         val activeLinesList = _uiState.value.activeLines.values.toList()
-        val allStops = clusterBusStops(activeLinesList, _uiState.value.routeNodes)
+        if (activeLinesList.isNotEmpty()) {
+            val allStops = clusterBusStops(activeLinesList, _uiState.value.routeNodes)
+            selectNearestFromStopList(userLoc, allStops)
+            return
+        }
+
+        // No active lines selected: fall back to locally cached stops near user location
+        viewModelScope.launch {
+            val cachedStops = withContext(Dispatchers.IO) {
+                val bounds = boundingBoxForRadius(userLoc.latitude, userLoc.longitude, 800.0)
+                val records = repository.getBusStopsInBounds(
+                    minLat = bounds.minLat,
+                    maxLat = bounds.maxLat,
+                    minLon = bounds.minLon,
+                    maxLon = bounds.maxLon,
+                    limit = 400
+                )
+                val catalog = (_uiState.value.flatLines.ifEmpty { repository.getCachedFlatLines() })
+                    .associateBy { it.codLinea.trim() }
+                clusterCachedStops(records, catalog)
+            }
+            val candidates = cachedStops.ifEmpty { _uiState.value.availableStops }
+            selectNearestFromStopList(userLoc, candidates)
+        }
+    }
+
+    private fun selectNearestFromStopList(userLoc: Location, allStops: List<MapBusStop>) {
         if (allStops.isEmpty()) {
             showStopToast("No hay paradas disponibles")
             return
@@ -900,14 +960,18 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
         }
         if (nearest != null) {
             selectReferenceStop(nearest)
-            val stopName = nearest.name.takeIf { it.isNotBlank() } ?: "Parada de colectivo"
-            val linesText = if (nearest.lineNames.isNotEmpty()) {
-                if (nearest.lineNames.size == 1) "Línea ${nearest.lineNames.first()}"
-                else "Líneas: ${nearest.lineNames.joinToString(", ")}"
-            } else ""
-            val msg = if (linesText.isNotBlank()) "$stopName\n$linesText" else stopName
-            showStopToast(msg)
+            showStopToast(formatStopToast(nearest))
         }
+    }
+
+    fun formatStopToast(stop: MapBusStop): String {
+        val stopName = stop.name.takeIf { it.isNotBlank() } ?: "Parada de colectivo"
+        val dirLine = stop.directionLabel?.takeIf { it.isNotBlank() }
+        val linesText = if (stop.lineNames.isNotEmpty()) {
+            if (stop.lineNames.size == 1) "Línea ${stop.lineNames.first()}"
+            else "Líneas: ${stop.lineNames.joinToString(", ")}"
+        } else null
+        return listOfNotNull(stopName, dirLine, linesText).joinToString("\n")
     }
 
     fun isLocationPermissionGranted(): Boolean = locationTracker.isPermissionGranted()
@@ -1105,7 +1169,167 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
                     syncProgressText = null
                 )
             }
+            if (_uiState.value.selectedLines.isEmpty()) {
+                refreshAvailableStopsIfNeeded(immediate = true)
+            }
         }
+    }
+
+    fun onViewportChanged(
+        minLat: Double,
+        maxLat: Double,
+        minLon: Double,
+        maxLon: Double,
+        zoom: Double
+    ) {
+        if (maxLat <= minLat || maxLon <= minLon) return
+        lastViewportBounds = GeoBounds(
+            minLat = minLat,
+            maxLat = maxLat,
+            minLon = minLon,
+            maxLon = maxLon
+        )
+        lastViewportZoom = zoom
+        refreshAvailableStopsIfNeeded(immediate = false)
+    }
+
+    private fun refreshAvailableStopsIfNeeded(immediate: Boolean) {
+        val state = _uiState.value
+        if (state.selectedLines.isNotEmpty() || !state.showStops) {
+            availableStopsJob?.cancel()
+            availableStopsJob = null
+            if (state.availableStops.isNotEmpty() && state.selectedLines.isNotEmpty()) {
+                _uiState.update { it.copy(availableStops = emptyList()) }
+            }
+            return
+        }
+        if (!isForegroundActive) return
+        if (lastViewportZoom < 13.0) {
+            availableStopsJob?.cancel()
+            availableStopsJob = null
+            if (state.availableStops.isNotEmpty()) {
+                _uiState.update { it.copy(availableStops = emptyList()) }
+            }
+            return
+        }
+        val bounds = lastViewportBounds ?: return
+        availableStopsJob?.cancel()
+        availableStopsJob = viewModelScope.launch {
+            if (!immediate) {
+                delay(250L)
+            }
+            val clustered = withContext(Dispatchers.IO) {
+                val latPad = (bounds.maxLat - bounds.minLat) * 0.1
+                val lonPad = (bounds.maxLon - bounds.minLon) * 0.1
+                val records = repository.getBusStopsInBounds(
+                    minLat = bounds.minLat - latPad,
+                    maxLat = bounds.maxLat + latPad,
+                    minLon = bounds.minLon - lonPad,
+                    maxLon = bounds.maxLon + lonPad,
+                    limit = 350
+                )
+                val catalog = (_uiState.value.flatLines.ifEmpty { repository.getCachedFlatLines() })
+                    .associateBy { it.codLinea.trim() }
+                clusterCachedStops(records, catalog)
+            }
+            if (_uiState.value.selectedLines.isEmpty()) {
+                _uiState.update { it.copy(availableStops = clustered) }
+            }
+        }
+    }
+
+    fun requestNearbyLines(
+        location: Location? = _uiState.value.userLocation,
+        radiusMeters: Double = DEFAULT_NEARBY_RADIUS_METERS
+    ) {
+        val loc = location ?: return
+        nearbyLinesJob?.cancel()
+        _uiState.update {
+            it.copy(
+                isNearbySheetOpen = true,
+                isLoadingNearbyLines = true,
+                nearbyRadiusMeters = radiusMeters,
+                nearbyErrorMessage = null
+            )
+        }
+        nearbyLinesJob = viewModelScope.launch {
+            try {
+                val (hasStops, matches) = withContext(Dispatchers.IO) {
+                    val stopsCount = repository.getCachedStopsCount()
+                    if (stopsCount <= 0) {
+                        false to emptyList()
+                    } else {
+                        val catalog = (_uiState.value.flatLines.ifEmpty { repository.getCachedFlatLines() })
+                            .associateBy { it.codLinea.trim() }
+                        true to repository.findNearbyLines(
+                            userLat = loc.latitude,
+                            userLon = loc.longitude,
+                            lineCatalog = catalog,
+                            radiusMeters = radiusMeters
+                        )
+                    }
+                }
+                _uiState.update {
+                    it.copy(
+                        isLoadingNearbyLines = false,
+                        hasCachedStopsForNearby = hasStops,
+                        nearbyLines = matches,
+                        nearbyErrorMessage = null
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        isLoadingNearbyLines = false,
+                        nearbyErrorMessage = SaetaApiErrorParser.formatUserMessage(e)
+                    )
+                }
+            }
+        }
+    }
+
+    fun closeNearbySheet() {
+        _uiState.update { it.copy(isNearbySheetOpen = false) }
+    }
+
+    fun toggleLineByCode(lineCode: String) {
+        val catalog = _uiState.value.flatLines.ifEmpty { repository.getCachedFlatLines() }
+        val line = catalog.find { it.codLinea == lineCode }
+        if (line != null) {
+            toggleLineSelection(line)
+        } else {
+            showStopToast("Línea $lineCode no disponible")
+        }
+    }
+
+    fun focusStopFromNearby(match: NearbyLineMatch): MapBusStop {
+        val stop = match.nearestStop
+        val lineName = match.line?.nombreCorto ?: match.lineId
+        val cleanCode = stop.stopCode.trim().takeIf { it.isNotEmpty() }
+        val dirHint = match.directionHint ?: inferDirectionHintFromStopCode(cleanCode)
+        val leg = when (dirHint) {
+            "Ida" -> RouteLeg.OUTBOUND
+            "Vuelta" -> RouteLeg.INBOUND
+            else -> null
+        }
+        val mapStop = MapBusStop(
+            id = cleanCode ?: "cached_${stop.lineId}_${stop.latitude}_${stop.longitude}",
+            latitude = stop.latitude,
+            longitude = stop.longitude,
+            name = stop.stopName.takeIf { it.isNotBlank() } ?: "Parada de colectivo",
+            code = cleanCode,
+            lineCodes = listOf(stop.lineId),
+            lineNames = listOf(lineName),
+            colorHex = "#F7BA31",
+            directionLabel = dirHint,
+            routeLeg = leg
+        )
+        selectReferenceStop(mapStop)
+        closeNearbySheet()
+        showStopToast(formatStopToast(mapStop))
+        return mapStop
     }
 
     private fun filterLines(lines: List<FlatBusLine>, query: String): List<FlatBusLine> {
@@ -1139,12 +1363,14 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
 
     fun toggleStops() {
         _uiState.update { it.copy(showStops = !it.showStops) }
+        refreshAvailableStopsIfNeeded(immediate = true)
     }
 
     override fun onCleared() {
         super.onCleared()
         onMapStop()
         stopToastJob?.cancel()
+        nearbyLinesJob?.cancel()
         networkCallback?.let {
             try { connectivityManager.unregisterNetworkCallback(it) } catch (_: Exception) {}
             networkCallback = null

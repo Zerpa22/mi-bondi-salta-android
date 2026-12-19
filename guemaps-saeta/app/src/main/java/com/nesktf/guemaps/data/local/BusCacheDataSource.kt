@@ -15,6 +15,13 @@ interface BusCacheDataSource {
     fun getCachedBusRouteUpdatedAt(lineId: String): Long?
 
     fun searchBusStops(query: String, limit: Int = 60): List<BusStopRecord>
+    fun getBusStopsInBounds(
+        minLat: Double,
+        maxLat: Double,
+        minLon: Double,
+        maxLon: Double,
+        limit: Int = 350
+    ): List<BusStopRecord>
     fun getAllCachedRouteLineIds(): Set<String>
     fun getCachedRoutesCount(): Int
     fun getCachedStopsCount(): Int
